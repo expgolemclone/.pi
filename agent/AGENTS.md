@@ -24,7 +24,7 @@
 - git ではなく jj を使う. Conventional Commits に従う.
 - `main` bookmark のみ許可する.
 - expgolemclone 以外の repository には push しない.
-- 作業開始時に commit していない変更がある場合は, commit して push する.
+- 作業開始時に未コミット変更があったら, 破棄する.
 - private repository では GitHub Actions を使わない.
 - repomapで管理する.
 
