@@ -9,7 +9,7 @@
 
 ## 事前準備
 
-- `expgolemclone/repomap/profiles/*.json` を読む.
+- `C:/dev/system/dev-tools/repomap/profiles/*.json` を読む.
 - 関連 repository の `RULES.md` と `SKILL.md` を読む.
 - software の install や tool/runtime の version 管理を行う前に `~/.config/mise/RULES.md` を読む.
 
