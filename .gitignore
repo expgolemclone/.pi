@@ -13,6 +13,9 @@
 !/agent/extensions/
 /agent/extensions/*
 !/agent/extensions/notify.ts
+!/agent/extensions/fast-mode/
+/agent/extensions/fast-mode/*
+!/agent/extensions/fast-mode/index.ts
 !/agent/extensions/custom-compaction/
 /agent/extensions/custom-compaction/*
 !/agent/extensions/custom-compaction/index.ts
@@ -20,6 +23,7 @@
 !/tests/
 /tests/*
 !/tests/native-settings.test.mjs
+!/tests/fast-mode.test.mjs
 !/tests/instructions.test.mjs
 !/tests/notifications.test.mjs
 !/tests/mcp.test.mjs

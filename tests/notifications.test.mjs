@@ -19,7 +19,7 @@ const home = mkdtempSync('C:/dev/tmp/pi-notifications-test-');
 after(() => rmSync(home, { recursive: true, force: true }));
 const piRoot = join(home, '.pi');
 for (const path of ['agent/AGENTS.md', 'agent/mcp.json', 'agent/settings.json',
-  'agent/sounds', 'agent/extensions/custom-compaction', 'agent/extensions/notify.ts']) {
+  'agent/sounds', 'agent/extensions/custom-compaction', 'agent/extensions/fast-mode', 'agent/extensions/notify.ts']) {
   mkdirSync(dirname(join(piRoot, path)), { recursive: true });
   cpSync(join(root, path), join(piRoot, path), { recursive: true });
 }
@@ -118,6 +118,7 @@ test('Pi discovers each extension once without a model-selection controller or c
   const handlers = Object.fromEntries(result.extensions.map(extension => [extension.path, [...extension.handlers.keys()]]));
   assert.deepEqual(handlers[join(piRoot, 'agent/extensions/notify.ts')], ['session_start', 'input', 'agent_start', 'agent_settled', 'session_shutdown']);
   assert.deepEqual(handlers[join(piRoot, 'agent/extensions/custom-compaction/index.ts')], ['session_before_compact']);
+  assert.deepEqual(handlers[join(piRoot, 'agent/extensions/fast-mode/index.ts')], ['before_provider_request']);
 });
 
 test('settlement is interactive-only and does not start work while loading', async t => {

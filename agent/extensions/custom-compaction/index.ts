@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { fastModePayload } from "../fast-mode/index.js";
 
 export default function (pi: ExtensionAPI) {
   pi.on("session_before_compact", async (event, ctx) => {
@@ -14,6 +15,7 @@ export default function (pi: ExtensionAPI) {
 
       const { preparation, customInstructions, signal } = event;
       const { messagesToSummarize, turnPrefixMessages, previousSummary } = preparation;
+      const reasoning = pi.getThinkingLevel();
 
       const response = await ctx.modelRegistry.streamSimple(model, {
         systemPrompt,
@@ -30,7 +32,8 @@ export default function (pi: ExtensionAPI) {
           timestamp: Date.now(),
         }],
       }, {
-        reasoning: pi.getThinkingLevel(),
+        reasoning,
+        onPayload: (payload, requestModel) => fastModePayload(payload, requestModel, reasoning),
         signal,
         cacheRetention: "none",
         sessionId: randomUUID(),

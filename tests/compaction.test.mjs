@@ -22,6 +22,7 @@ async function fixture(t) {
   const agentDir = join(directory, 'agent');
   const bundle = join(agentDir, 'extensions/custom-compaction');
   cpSync(join(root, bundlePath), bundle, { recursive: true });
+  cpSync(join(root, 'agent/extensions/fast-mode'), join(agentDir, 'extensions/fast-mode'), { recursive: true });
   const extensionPath = join(bundle, 'index.ts');
   const promptPath = join(bundle, 'COMPACTION.md');
   const loaded = await loadExtensions([extensionPath], directory);
@@ -85,7 +86,8 @@ for (const reason of ['manual', 'threshold', 'overflow']) {
     assert.equal(options.maxTokens, undefined);
     assert.equal(options.reasoning, 'medium');
     assert.equal(options.cacheRetention, 'none');
-    assert.equal(options.onPayload, undefined);
+    assert.equal(typeof options.onPayload, 'function');
+    assert.equal(options.onPayload({ model: model.id }, model), undefined);
     assert.match(options.sessionId, /^[0-9a-f-]{36}$/);
     assert.deepEqual(f.notifications, []);
   });
@@ -101,7 +103,7 @@ test('split turns combine history and prefix once and keep custom instructions',
   assert.equal(input.conversation, '[User]: old request\n\n[User]: prefix request');
   assert.equal(input.customInstructions, 'include unresolved errors');
   assert.equal(f.requests.length, 1);
-  assert.equal(f.requests[0].options.onPayload, undefined);
+  assert.equal(typeof f.requests[0].options.onPayload, 'function');
 });
 
 test('initial compaction and prompt edits need no reload or independent output budget', async (t) => {
@@ -173,13 +175,15 @@ test('UI failure cannot cause a native prompt fallback', async (t) => {
   assert.equal(f.requests.length, 0);
 });
 
-test('compaction is self-contained and discovery registers it once without a prompt command', async (t) => {
+test('discovery registers compaction and fast mode once without a prompt command', async (t) => {
   const f = await fixture(t);
   const discovered = await discoverAndLoadExtensions([], f.directory, f.agentDir);
   assert.deepEqual(discovered.errors, []);
-  assert.equal(discovered.extensions.length, 1);
-  assert.deepEqual([...discovered.extensions[0].handlers.keys()], ['session_before_compact']);
-  assert.equal(discovered.extensions[0].handlers.get('session_before_compact').length, 1);
+  assert.equal(discovered.extensions.length, 2);
+  const compaction = discovered.extensions.find(extension => extension.handlers.has('session_before_compact'));
+  const fastMode = discovered.extensions.find(extension => extension.handlers.has('before_provider_request'));
+  assert.equal(compaction.handlers.get('session_before_compact').length, 1);
+  assert.equal(fastMode.handlers.get('before_provider_request').length, 1);
   assert.deepEqual(loadPromptTemplates({ cwd: f.directory, agentDir: f.agentDir,
     promptPaths: [], includeDefaults: true }), { templates: [], diagnostics: [] });
   assert.equal(existsSync(join(root, 'agent/COMPACTION.md')), false);
