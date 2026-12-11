@@ -41,6 +41,7 @@
 
 ## 作業環境と repository 運用
 
+- すべての repository は repomap で管理する (追加, 移動, 削除時は `C:/dev/system/dev-tools/repomap/RULES.md` に従う).
 - git ではなく jj を使い, commit メッセージは Conventional Commits に従う.
 - `jj workspace` と一時ファイルは `C:/dev/tmp` 配下に置く. 他の session の一時ファイルは読まない.
 - `jj workspace` は `--sparse-patterns empty` で作成し, 必要なファイルのみ実体化する.
@@ -48,7 +49,6 @@
 - bookmark は `main` のみ許可する.
 - push できるのは `expgolemclone` の repository のみとし, それ以外には push しない.
 - private repository では GitHub Actions を使わない.
-- repository の作成, 配置, 削除は repomap で管理する.
 - SSD への書き込みを抑える.
 
 ## ツール利用
@@ -62,8 +62,9 @@
 
 ### GUI 操作
 
-- 許可不要: MCP または CLI から実行する既存の GUI 自動化 (OS レベルの操作を含む).
-- 禁止: MCP または CLI で代替できる対話的な GUI 操作, および新規の OS レベル GUI 自動化.
+- GUI 操作を制限する理由はコンテキスト効率にある (対話的な操作による消費を避けるため).
+- 許可不要: 既存プログラム (test, MCP, CLI 等) による GUI 操作 (OS レベルを含む). GUI を理由に skip しない.
+- 禁止: 既存プログラムで代替できる対話的な GUI 操作, 新規の OS レベル GUI 自動化.
 - 明示許可が必要: 上記以外の GUI 操作.
 - GUI 操作を行う window は user の邪魔にならないように最小化して作業する.
 - ブラウザを含む GUI アプリケーションのヘッドレスモードは, ローカルテストを含め使わない.
