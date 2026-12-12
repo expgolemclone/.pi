@@ -14,6 +14,10 @@
   ],
   "defaultProvider": "openai",
   "defaultModel": "gpt-6.3-astra",
+  "enabledModels": [
+    "openai/gpt-6.3-astra",
+    "openai-codex/gpt-6.3-astra"
+  ],
   "hideThinkingBlock": true,
   "defaultThinkingLevel": "max",
   "lastChangelogVersion": "1.10.0",

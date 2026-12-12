@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 import test from 'node:test';
+import settings from '../agent/settings.json' with { type: 'json' };
 import { aiRoot, packageRoot, sdk } from './support/pi-runtime.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -15,7 +16,7 @@ const codex = await import(pathToFileURL(join(aiRoot, 'dist/api/openai-codex-res
 const codexToken = `header.${Buffer.from(JSON.stringify({
   'https://api.openai.com/auth': { chatgpt_account_id: 'offline-account' },
 })).toString('base64url')}.signature`;
-const modelId = 'gpt-6.1-terra';
+const modelId = settings.defaultModel;
 const userMessage = { role: 'user', content: 'offline request', timestamp: 1 };
 
 async function requestBody(request) {
@@ -60,21 +61,20 @@ async function fixture(t, paths = [fastPath]) {
   return { dir, loaded, runtime, registry, models, handler, setLevel: value => { level = value; } };
 }
 
-test('priority is scoped to the requested model, provider, API and max thinking level', async t => {
+test('priority applies at every thinking level only to matching model, provider and API requests', async t => {
   const f = await fixture(t);
   const model = f.models.openai;
   const payload = { model: modelId, input: ['unchanged'], store: false };
-  assert.deepEqual(f.handler({ payload }, { model }), { ...payload, service_tier: 'priority' });
-  assert.equal(Object.hasOwn(payload, 'service_tier'), false);
-  for (const level of ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']) {
+  for (const level of ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
     f.setLevel(level);
-    assert.equal(f.handler({ payload }, { model }), undefined, level);
+    assert.deepEqual(f.handler({ payload }, { model }), { ...payload, service_tier: 'priority' }, level);
   }
-  f.setLevel('max');
+  assert.equal(Object.hasOwn(payload, 'service_tier'), false);
   for (const other of [undefined, { ...model, id: 'other' }, { ...model, provider: 'other' },
     { ...model, api: 'other' }]) {
     assert.equal(f.handler({ payload }, { model: other }), undefined);
   }
+  assert.equal(f.handler({ payload: { model: 'other' } }, { model: { ...model, id: 'other' } }), undefined);
   for (const other of [null, 'text', [], { model: 'other' }, {}]) {
     assert.equal(f.handler({ payload: other }, { model }), undefined);
   }
@@ -107,7 +107,7 @@ test('native OpenAI and Codex transports retain the hook after cross-provider ro
     assert.equal(result.stopReason, 'stop', result.errorMessage);
     assert.equal(requests.at(-1).host, target === 'openai' ? 'api.openai.com' : 'chatgpt.com');
     assert.equal(requests.at(-1).body.model, modelId);
-    assert.equal(requests.at(-1).body.service_tier, level === 'max' ? 'priority' : undefined);
+    assert.equal(requests.at(-1).body.service_tier, 'priority');
   }
   assert.equal(requests.length, cases.length);
 });
@@ -136,7 +136,7 @@ test('custom compaction keeps the same policy after routing to Codex', async t =
     f.setLevel(level);
     const result = await handler({ preparation, reason: 'manual', signal: new AbortController().signal }, ctx);
     assert.equal(result.compaction.summary, 'offline response');
-    assert.equal(bodies.at(-1).service_tier, level === 'max' ? 'priority' : undefined);
+    assert.equal(bodies.at(-1).service_tier, 'priority');
   }
 });
 

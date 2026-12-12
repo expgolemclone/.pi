@@ -37,7 +37,7 @@ export default function (pi: ExtensionAPI) {
       const options: SimpleStreamOptions = {
         ...settings.getProviderRetrySettings(),
         reasoning: reasoning === "off" ? undefined : reasoning,
-        onPayload: (payload, requestModel) => fastModePayload(payload, requestModel, reasoning),
+        onPayload: fastModePayload,
         signal,
         cacheRetention: "none",
         sessionId: randomUUID(),

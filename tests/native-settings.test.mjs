@@ -96,9 +96,8 @@ test('real CLI preserves the model and thinking restored from a session', t => {
   assert.match(f.run([], manager.getSessionFile()).stderr, /selection:alternate:low/);
 });
 
-test('normal and custom-compaction OAuth requests use priority only at max', async t => {
+test('normal and custom-compaction OAuth requests always use priority for the default model', async t => {
   const f = fixture(t);
-  const fastModelId = 'gpt-6.1-terra';
   cpSync(join(sdk.getAgentDir(), 'models-store.json'), join(f.agentDir, 'models-store.json'));
   const bodies = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -106,7 +105,8 @@ test('normal and custom-compaction OAuth requests use priority only at max', asy
     const headers = new Headers(options.headers);
     assert.equal(headers.get('authorization'), 'Bearer fixture-oauth-access');
     const body = JSON.parse(options.body);
-    assert.equal(body.model, fastModelId);
+    assert.equal(body.model, config.defaultModel);
+    assert.equal(body.service_tier, 'priority');
     bodies.push(body);
     const item = { type: 'message', id: 'fixture-message', role: 'assistant', status: 'completed',
       content: [{ type: 'output_text', text: 'fixture checkpoint', annotations: [] }] };
@@ -122,10 +122,9 @@ test('normal and custom-compaction OAuth requests use priority only at max', asy
   const runtime = await ModelRuntime.create({ authPath: join(f.agentDir, 'auth.json'),
     modelsPath: join(f.agentDir, 'models.json'), allowModelNetwork: false });
   const registry = new ModelRegistry(runtime);
-  const model = registry.find('openai', fastModelId);
+  const model = registry.find('openai', config.defaultModel);
   assert.ok(model);
   assert.equal((await registry.getApiKeyAndHeaders(model)).apiKey, 'fixture-oauth-access');
-  assert.equal(model.samplingParams?.service_tier, undefined);
   const loaded = await loadExtensions([
     join(root, 'agent/extensions/fast-mode/index.ts'), join(root, 'agent/extensions/custom-compaction/index.ts'),
   ], f.home);
@@ -141,7 +140,6 @@ test('normal and custom-compaction OAuth requests use priority only at max', asy
       systemPrompt: 'Normal agent prompt', messages: [{ role: 'user', content: 'fixture request', timestamp: 1 }],
     }, { reasoning, maxRetries: 0, onPayload: payload => requestHandler({ payload }, { model }) }).result();
     assert.equal(response.stopReason, 'stop', response.errorMessage);
-    assert.equal(bodies.at(-1).service_tier, reasoning === 'max' ? 'priority' : undefined);
   }
   assert.equal(bodies.length, 2);
 
@@ -151,16 +149,13 @@ test('normal and custom-compaction OAuth requests use priority only at max', asy
     turnPrefixMessages: [], firstKeptEntryId: 'keep', tokensBefore: 5000, settings: { reserveTokens: 0 } };
   const ctx = { model, modelRegistry: registry, ui: { notify: message => assert.fail(message) } };
   const prompt = readFileSync(join(root, 'agent/extensions/custom-compaction/COMPACTION.md'), 'utf8').trim();
-  for (const reason of ['manual', 'threshold', 'overflow']) {
+  for (const [reason, thinking] of [['manual', 'off'], ['threshold', 'high'], ['overflow', 'max']]) {
+    level = thinking;
     const result = await handler({ preparation, reason, signal: new AbortController().signal }, ctx);
     assert.equal(result.compaction.summary, 'fixture checkpoint');
     assert.equal(result.compaction.usage.totalTokens, 30);
-    assert.equal(bodies.at(-1).service_tier, 'priority');
     const instruction = bodies.at(-1).input.find(item => item.role === 'developer' || item.role === 'system');
     assert.equal(instruction.content, prompt);
   }
-  level = 'off';
-  await handler({ preparation, reason: 'manual', signal: new AbortController().signal }, ctx);
-  assert.equal(Object.hasOwn(bodies.at(-1), 'service_tier'), false);
-  assert.equal(bodies.length, 6);
+  assert.equal(bodies.length, 5);
 });
