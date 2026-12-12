@@ -83,7 +83,6 @@ function harness(t, exec = t.mock.fn(async () => success), extension = notifier)
     },
   } };
   extension({ on: (name, handler) => handlers.set(name, handler), exec });
-  assert.deepEqual([...handlers.keys()], ['session_start', 'input', 'agent_start', 'agent_settled', 'session_shutdown']);
   return { handlers, ctx, exec, writes, minimizes, restores, windowWrites, widgets, appearances, notifications,
     replyColors: colors => resolveColors(colors), rejectColors: error => rejectColors(error), lateReply: () => onLateReply,
     input: value => listener?.(value), removed: () => removed };
@@ -116,7 +115,8 @@ test('Pi discovers each extension once without a model-selection controller or c
   assert.ok(result.extensions.every(extension => !extension.tools.has('kintone_connect')));
   assert.equal(result.runtime.mcpServers.list().length, 1);
   const handlers = Object.fromEntries(result.extensions.map(extension => [extension.path, [...extension.handlers.keys()]]));
-  assert.deepEqual(handlers[join(piRoot, 'agent/extensions/notify.ts')], ['session_start', 'input', 'agent_start', 'agent_settled', 'session_shutdown']);
+  assert.deepEqual(handlers[join(piRoot, 'agent/extensions/notify.ts')],
+    ['session_start', 'input', 'before_agent_start', 'agent_start', 'agent_settled', 'session_shutdown']);
   assert.deepEqual(handlers[join(piRoot, 'agent/extensions/custom-compaction/index.ts')], ['session_before_compact']);
   assert.deepEqual(handlers[join(piRoot, 'agent/extensions/fast-mode/index.ts')], ['before_provider_request']);
 });
@@ -136,11 +136,24 @@ test('settlement is interactive-only and does not start work while loading', asy
   assert.deepEqual(h.widgets, []);
 });
 
-test('interactive submissions minimize their Windows Terminal without changing the prompt', async t => {
+test('only started interactive runs and their steering and follow-ups minimize the terminal', async t => {
   terminalEnvironment(t);
   const h = harness(t);
   start(h);
-  for (const streamingBehavior of [undefined, 'steer', 'followUp']) {
+  const input = h.handlers.get('input');
+  await input({ source: 'interactive', text: 'rejected' }, h.ctx);
+  assert.deepEqual(h.minimizes, []);
+  h.handlers.get('before_agent_start')({ messageType: 'custom' }, h.ctx);
+  h.handlers.get('agent_start')({}, h.ctx);
+  assert.deepEqual(h.minimizes, []);
+  await input({ source: 'interactive', text: 'accepted' }, h.ctx);
+  h.handlers.get('before_agent_start')({ messageType: 'user' }, h.ctx);
+  assert.deepEqual(h.minimizes, []);
+  h.ctx.signal = new AbortController().signal;
+  h.handlers.get('agent_start')({}, h.ctx);
+  h.handlers.get('agent_start')({}, h.ctx); // Internal retry, no new submission.
+  assert.equal(h.minimizes.length, 1);
+  for (const streamingBehavior of ['steer', 'followUp']) {
     const event = { source: 'interactive', text: 'fixture prompt', streamingBehavior };
     assert.equal(await h.handlers.get('input')(event, h.ctx), undefined);
     assert.equal(event.text, 'fixture prompt');
@@ -154,10 +167,13 @@ test('noninteractive and extension inputs do not minimize a window', async t => 
   terminalEnvironment(t);
   const h = harness(t);
   for (const mode of ['print', 'json', 'rpc']) {
-    await h.handlers.get('input')({ source: 'interactive', text: 'prompt' }, { ...h.ctx, mode });
+    const ctx = { ...h.ctx, mode };
+    await h.handlers.get('input')({ source: 'interactive', text: 'prompt' }, ctx);
+    h.handlers.get('agent_start')({}, ctx);
   }
   for (const source of ['extension', 'rpc']) {
     await h.handlers.get('input')({ source, text: 'prompt' }, h.ctx);
+    h.handlers.get('agent_start')({}, h.ctx);
   }
   assert.deepEqual(h.minimizes, []);
   assert.equal(h.exec.mock.callCount(), 0);
@@ -167,6 +183,7 @@ test('without Windows Terminal a prompt does not minimize a window', async t => 
   terminalEnvironment(t, null);
   const h = harness(t);
   await h.handlers.get('input')({ source: 'interactive', text: 'prompt' }, h.ctx);
+  h.handlers.get('agent_start')({}, h.ctx);
   assert.deepEqual(h.minimizes, []);
 });
 
@@ -175,11 +192,13 @@ test('settlement restores immediately on the same stream after minimize', async 
   const h = harness(t);
   start(h);
   await h.handlers.get('input')({ source: 'interactive', text: 'first' }, h.ctx);
+  h.handlers.get('agent_start')({}, h.ctx);
   const first = settle(h);
   assert.deepEqual(h.windowWrites, ['\x1b[2t', '\x1b[1t']);
   h.input('x');
   await first;
-  await h.handlers.get('input')({ source: 'interactive', text: 'second', streamingBehavior: 'steer' }, h.ctx);
+  await h.handlers.get('input')({ source: 'interactive', text: 'second' }, h.ctx);
+  h.handlers.get('agent_start')({}, h.ctx);
   const second = settle(h);
   h.replyColors(originalColors);
   await second;
@@ -477,7 +496,7 @@ test('real Pi restores the correct Windows Terminal even from an inactive tab', 
   cpSync(join(root, 'agent/sounds'), join(agentDir, 'sounds'), { recursive: true });
   const config = JSON.parse(readFileSync(join(root, 'agent/settings.json'), 'utf8'));
   const fixturePath = join(directory, 'fixture.ts');
-  const settings = JSON.stringify({ ...config, extensions: [fixturePath],
+  const settings = JSON.stringify({ ...config, extensions: [fixturePath], lastChangelogVersion: sdk.VERSION,
     enableInstallTelemetry: false, cacheWarming: 'off', defaultProjectTrust: 'never' });
   writeFileSync(join(agentDir, 'settings.json'), settings);
   writeFileSync(join(agentDir, 'auth.json'), JSON.stringify({ openai: {
@@ -562,8 +581,8 @@ test('real Pi restores the correct Windows Terminal even from an inactive tab', 
           if (existsSync(paths.quit)) { clearInterval(timer); ctx.shutdown(); }
         }, 100);
       });
-      pi.on('before_agent_start', async event => {
-        if (event.messageType !== 'user' || event.prompt !== 'interactive fixture request') return;
+      pi.on('agent_start', async () => {
+        if (lastInput !== 'interactive fixture request') return;
         writeFileSync(paths.running, 'running');
         while (!consume(paths.release)) await new Promise(resolve => setTimeout(resolve, 50));
       });

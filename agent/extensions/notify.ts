@@ -56,6 +56,7 @@ function isUserInput(data: string) {
 
 export default function (pi: ExtensionAPI) {
   let ready: ReadyState | undefined;
+  let minimizeOnStart = false;
   let unsubscribe: (() => void) | undefined;
 
   function clearReady(ctx: ExtensionContext) {
@@ -80,13 +81,24 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("input", (event, ctx) => {
-    if (ctx.mode === "tui" && process.platform === "win32" && process.env.WT_SESSION && event.source === "interactive") {
-      clearReady(ctx);
-      process.stdout.write("\x1b[2t");
-    }
+    const interactive = ctx.mode === "tui" && process.platform === "win32" && !!process.env.WT_SESSION &&
+      event.source === "interactive";
+    if (interactive) clearReady(ctx);
+    // An idle input can be handled locally or fail authentication without ever settling.
+    if (!event.streamingBehavior) minimizeOnStart = interactive;
+    else if (interactive && ctx.signal) process.stdout.write("\x1b[2t");
   });
 
-  pi.on("agent_start", (_event, ctx) => clearReady(ctx));
+  pi.on("before_agent_start", (event) => {
+    // Custom messages bypass input, including after a rejected prompt.
+    if (event.messageType === "custom") minimizeOnStart = false;
+  });
+
+  pi.on("agent_start", (_event, ctx) => {
+    clearReady(ctx);
+    if (minimizeOnStart) process.stdout.write("\x1b[2t");
+    minimizeOnStart = false;
+  });
 
   pi.on("agent_settled", async (_event, ctx) => {
     if (ctx.mode !== "tui" || process.platform !== "win32") return;
@@ -141,6 +153,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    minimizeOnStart = false;
     clearReady(ctx);
     unsubscribe?.();
     unsubscribe = undefined;
