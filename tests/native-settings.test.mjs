@@ -98,6 +98,7 @@ test('real CLI preserves the model and thinking restored from a session', t => {
 
 test('normal and custom-compaction OAuth requests use priority only at max', async t => {
   const f = fixture(t);
+  const fastModelId = 'gpt-6.1-terra';
   cpSync(join(sdk.getAgentDir(), 'models-store.json'), join(f.agentDir, 'models-store.json'));
   const bodies = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -105,7 +106,7 @@ test('normal and custom-compaction OAuth requests use priority only at max', asy
     const headers = new Headers(options.headers);
     assert.equal(headers.get('authorization'), 'Bearer fixture-oauth-access');
     const body = JSON.parse(options.body);
-    assert.equal(body.model, config.defaultModel);
+    assert.equal(body.model, fastModelId);
     bodies.push(body);
     const item = { type: 'message', id: 'fixture-message', role: 'assistant', status: 'completed',
       content: [{ type: 'output_text', text: 'fixture checkpoint', annotations: [] }] };
@@ -121,7 +122,7 @@ test('normal and custom-compaction OAuth requests use priority only at max', asy
   const runtime = await ModelRuntime.create({ authPath: join(f.agentDir, 'auth.json'),
     modelsPath: join(f.agentDir, 'models.json'), allowModelNetwork: false });
   const registry = new ModelRegistry(runtime);
-  const model = registry.find(config.defaultProvider, config.defaultModel);
+  const model = registry.find('openai', fastModelId);
   assert.ok(model);
   assert.equal((await registry.getApiKeyAndHeaders(model)).apiKey, 'fixture-oauth-access');
   assert.equal(model.samplingParams?.service_tier, undefined);
@@ -133,7 +134,7 @@ test('normal and custom-compaction OAuth requests use priority only at max', asy
   loaded.runtime.getThinkingLevel = () => level;
   const requestHandler = loaded.extensions.find(extension => extension.handlers.has('before_provider_request'))
     .handlers.get('before_provider_request')[0];
-  for (const reasoning of ['off', config.defaultThinkingLevel]) {
+  for (const reasoning of ['off', 'max']) {
     level = reasoning;
     const response = await registry.streamSimple(model, {
       systemPrompt: 'Normal agent prompt', messages: [{ role: 'user', content: 'fixture request', timestamp: 1 }],
