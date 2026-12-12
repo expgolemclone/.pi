@@ -132,6 +132,7 @@ test('normal and custom-compaction OAuth requests use priority only at max', asy
   assert.deepEqual(loaded.errors, []);
   let level = 'off';
   loaded.runtime.getThinkingLevel = () => level;
+  loaded.runtime.getSettings = () => config;
   const requestHandler = loaded.extensions.find(extension => extension.handlers.has('before_provider_request'))
     .handlers.get('before_provider_request')[0];
   for (const reasoning of ['off', 'max']) {

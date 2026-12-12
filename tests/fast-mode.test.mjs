@@ -54,6 +54,7 @@ async function fixture(t, paths = [fastPath]) {
   assert.ok(models.openai && models['openai-codex']);
   let level = 'max';
   loaded.runtime.getThinkingLevel = () => level;
+  loaded.runtime.getSettings = () => ({});
   const handler = loaded.extensions.find(extension => extension.handlers.has('before_provider_request'))
     ?.handlers.get('before_provider_request')[0];
   return { dir, loaded, runtime, registry, models, handler, setLevel: value => { level = value; } };

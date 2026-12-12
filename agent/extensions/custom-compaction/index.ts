@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
+import { type Context, retryAssistantCall, type SimpleStreamOptions } from "@earendil-works/pi-ai";
+import { convertToLlm, serializeConversation, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { fastModePayload } from "../fast-mode/index.js";
 
@@ -17,7 +18,8 @@ export default function (pi: ExtensionAPI) {
       const { messagesToSummarize, turnPrefixMessages, previousSummary } = preparation;
       const reasoning = pi.getThinkingLevel();
 
-      const response = await ctx.modelRegistry.streamSimple(model, {
+      const settings = SettingsManager.inMemory(pi.getSettings());
+      const context: Context = {
         systemPrompt,
         messages: [{
           role: "user",
@@ -31,13 +33,20 @@ export default function (pi: ExtensionAPI) {
           }],
           timestamp: Date.now(),
         }],
-      }, {
-        reasoning,
+      };
+      const options: SimpleStreamOptions = {
+        ...settings.getProviderRetrySettings(),
+        reasoning: reasoning === "off" ? undefined : reasoning,
         onPayload: (payload, requestModel) => fastModePayload(payload, requestModel, reasoning),
         signal,
         cacheRetention: "none",
         sessionId: randomUUID(),
-      }).result();
+      };
+      const response = await retryAssistantCall(
+        () => ctx.modelRegistry.streamSimple(model, context, options).result(),
+        settings.getRetrySettings(),
+        signal,
+      );
 
       signal.throwIfAborted();
       if (response.stopReason !== "stop") {

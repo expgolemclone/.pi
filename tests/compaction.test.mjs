@@ -32,6 +32,7 @@ async function fixture(t) {
   assert.deepEqual([...extension.handlers.keys()], ['session_before_compact']);
   assert.equal(extension.handlers.get('session_before_compact').length, 1);
   loaded.runtime.getThinkingLevel = () => 'medium';
+  loaded.runtime.getSettings = () => ({});
   const handler = extension.handlers.get('session_before_compact')[0];
   const signal = new AbortController().signal;
   const preparation = {
@@ -197,7 +198,7 @@ test('zero reserve does not disable manual compaction or impose a separate outpu
   assert.equal(f.requests[0].options.maxTokens, undefined);
 });
 
-for (const scenario of ['manual', 'threshold', 'incomplete']) {
+for (const scenario of ['manual', 'threshold', 'incomplete', 'transient', 'retry disabled']) {
   test(`SDK ${scenario} compaction respects the custom prompt and checkpoint contract`, async (t) => {
     const automatic = scenario === 'threshold';
     const f = await fixture(t);
@@ -209,7 +210,10 @@ for (const scenario of ['manual', 'threshold', 'incomplete']) {
     const model = runtime.getModel(faux.provider.id, 'compaction-test');
     assert.ok(model);
     const settings = { enabled: true, reserveTokens: 29000, keepRecentTokens: 100 };
-    const settingsManager = SettingsManager.inMemory({ compaction: settings, retry: { enabled: false } });
+    const transient = scenario === 'transient' || scenario === 'retry disabled';
+    const settingsManager = SettingsManager.inMemory({
+      compaction: settings, retry: { enabled: scenario === 'transient', baseDelayMs: 1, maxRetries: 1 },
+    });
     const manager = SessionManager.inMemory(f.directory);
     manager.appendMessage({ role: 'user', content: 'old task '.repeat(1000), timestamp: 1 });
     manager.appendMessage(fauxAssistantMessage('old answer '.repeat(100)));
@@ -239,6 +243,10 @@ for (const scenario of ['manual', 'threshold', 'incomplete']) {
     session.subscribe((event) => { if (event.type === 'compaction_end') compactionEvents.push(event); });
     const requests = [];
     faux.setResponses([
+      ...(transient ? [(context, options) => {
+        requests.push({ context, options });
+        return fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'terminated' });
+      }] : []),
       (context, options) => {
         requests.push({ context, options });
         assert.equal(context.messages[0].role, 'system');
@@ -250,14 +258,14 @@ for (const scenario of ['manual', 'threshold', 'incomplete']) {
       },
       fauxAssistantMessage('continued normally'),
     ]);
-    if (scenario === 'incomplete') {
+    if (scenario === 'incomplete' || scenario === 'retry disabled') {
       const before = manager.getEntries();
       await assert.rejects(session.compact(), /Compaction cancelled/);
       assert.deepEqual(manager.getEntries(), before);
       assert.equal(faux.state.callCount, 1); // No native summarizer fallback.
       assert.equal(compactionEvents.length, 1);
       assert.equal(compactionEvents[0].result, undefined);
-      assert.match(notices[0], /Summary did not complete \(length\)/);
+      assert.match(notices[0], scenario === 'incomplete' ? /Summary did not complete \(length\)/ : /terminated/);
       return;
     }
     try {
@@ -267,7 +275,11 @@ for (const scenario of ['manual', 'threshold', 'incomplete']) {
       assert.fail(`${error}\n${notices.join('\n')}`);
     }
     assert.deepEqual(notices, []);
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, transient ? 2 : 1);
+    if (transient) {
+      assert.deepEqual(requests[1].context, requests[0].context);
+      assert.equal(requests[1].options.sessionId, requests[0].options.sessionId);
+    }
     assert.equal(compactionEvents.length, 1);
     assert.equal(compactionEvents[0].reason, automatic ? 'threshold' : 'manual');
     const entries = manager.getEntries().filter((entry) => entry.type === 'compaction');
