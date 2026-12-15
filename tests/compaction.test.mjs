@@ -31,7 +31,6 @@ async function fixture(t) {
   const [extension] = loaded.extensions;
   assert.deepEqual([...extension.handlers.keys()], ['session_before_compact']);
   assert.equal(extension.handlers.get('session_before_compact').length, 1);
-  loaded.runtime.getThinkingLevel = () => 'medium';
   loaded.runtime.getSettings = () => ({});
   const handler = extension.handlers.get('session_before_compact')[0];
   const signal = new AbortController().signal;
@@ -85,7 +84,7 @@ for (const reason of ['manual', 'threshold', 'overflow']) {
     assert.equal(context.tools, undefined);
     assert.equal(options.signal, f.event.signal);
     assert.equal(options.maxTokens, undefined);
-    assert.equal(options.reasoning, 'medium');
+    assert.equal(options.reasoning, undefined);
     assert.equal(options.cacheRetention, 'none');
     assert.equal(typeof options.onPayload, 'function');
     assert.equal(options.onPayload({ model: model.id }, model), undefined);

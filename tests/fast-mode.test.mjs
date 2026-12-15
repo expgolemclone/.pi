@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
@@ -24,9 +24,8 @@ async function requestBody(request) {
   return JSON.parse((request.headers.get('content-encoding') === 'zstd' ? zstdDecompressSync(bytes) : bytes).toString());
 }
 
-function completed(serviceTier) {
-  const item = { type: 'message', id: 'offline-message', role: 'assistant', status: 'completed',
-    content: [{ type: 'output_text', text: 'offline response', annotations: [] }] };
+function completed(serviceTier, item = { type: 'message', id: 'offline-message', role: 'assistant', status: 'completed',
+  content: [{ type: 'output_text', text: 'offline response', annotations: [] }] }) {
   const events = [
     { type: 'response.created', response: { id: 'offline-response' } },
     { type: 'response.output_item.done', output_index: 0, item },
@@ -43,8 +42,10 @@ async function fixture(t, paths = [fastPath]) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const loaded = await loadExtensions(paths, dir);
   assert.deepEqual(loaded.errors, []);
-  writeFileSync(join(dir, 'auth.json'), JSON.stringify({ openai: { type: 'oauth', access: 'offline-access',
-    refresh: 'offline-refresh', expires: 9999999999999 } }));
+  const auth = { type: 'oauth', refresh: 'offline-refresh', expires: 9999999999999 };
+  writeFileSync(join(dir, 'auth.json'), JSON.stringify({
+    openai: { ...auth, access: 'offline-access' }, 'openai-codex': { ...auth, access: codexToken },
+  }));
   const runtime = await sdk.ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null,
     allowModelNetwork: false });
   const registry = new sdk.ModelRegistry(runtime);
@@ -137,39 +138,53 @@ test('custom compaction keeps the same policy after routing to Codex', async t =
     const result = await handler({ preparation, reason: 'manual', signal: new AbortController().signal }, ctx);
     assert.equal(result.compaction.summary, 'offline response');
     assert.equal(bodies.at(-1).service_tier, 'priority');
+    assert.equal(bodies.at(-1).reasoning?.effort, undefined);
   }
 });
 
-test('a real SDK agent runs the provider hook before sending a normal request', async t => {
+test('restored Astra sessions keep Persistent and priority through a clock call on either provider', async t => {
   const f = await fixture(t);
+  const pkg = 'npm/node_modules/pi-codex-persistent';
+  cpSync(join(sdk.getAgentDir(), pkg), join(f.dir, pkg), { recursive: true });
+  for (const file of ['pi-codex-persistent.enabled', 'pi-codex-persistent.json']) {
+    cpSync(join(root, 'agent', file), join(f.dir, file));
+  }
+  t.mock.property(process, 'env', { ...process.env, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: f.dir });
   const bodies = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    assert.equal(new URL(url).host, 'api.openai.com');
-    const body = JSON.parse(options.body);
+    const body = await requestBody(new Request(url, options));
     bodies.push(body);
-    return completed(body.service_tier);
+    return completed(body.service_tier, bodies.length === 1 ? {
+      type: 'function_call', id: 'fc_clock', call_id: 'call_clock', name: 'persistent_clock', arguments: '{}',
+      status: 'completed',
+    } : undefined);
   });
-  const settingsManager = sdk.SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false },
-    compaction: { enabled: false } });
-  const resourceLoader = {
-    getExtensions: () => f.loaded,
-    getSkills: () => ({ skills: [], diagnostics: [] }),
-    getPrompts: () => ({ prompts: [], diagnostics: [] }),
-    getThemes: () => ({ themes: [], diagnostics: [] }),
-    getAgentsFiles: () => ({ agentsFiles: [] }),
-    getSystemPrompt: () => 'offline agent', getSystemPromptSource: () => undefined,
-    getAppendSystemPrompt: () => [], getAppendSystemPromptSources: () => [],
-    extendResources: () => {}, reload: async () => {},
-  };
-  const { session } = await sdk.createAgentSession({ cwd: f.dir, agentDir: f.dir, modelRuntime: f.runtime,
-    model: f.models.openai, thinkingLevel: 'max', tools: [], resourceLoader, settingsManager,
-    sessionManager: sdk.SessionManager.inMemory(f.dir) });
-  t.after(() => session.dispose());
-  const errors = [];
-  await session.bindExtensions({ onError: error => errors.push(error) });
-  await session.prompt('offline request');
-  assert.deepEqual(errors, []);
-  assert.equal(session.getLastAssistantText(), 'offline response');
-  assert.equal(bodies.length, 1);
-  assert.equal(bodies[0].service_tier, 'priority');
+  for (const model of Object.values(f.models)) {
+    bodies.length = 0;
+    const settingsManager = sdk.SettingsManager.inMemory({ packages: settings.packages, extensions: [fastPath],
+      defaultTools: [], transport: 'sse', cacheWarming: 'off', retry: { enabled: false } });
+    const sessionManager = sdk.SessionManager.inMemory(f.dir);
+    sessionManager.appendModelChange(model.provider, model.id);
+    sessionManager.appendThinkingLevelChange('max');
+    sessionManager.appendMessage(userMessage);
+    const { session } = await sdk.createAgentSession({ cwd: f.dir, agentDir: f.dir, modelRuntime: f.runtime,
+      settingsManager, sessionManager });
+    t.after(() => session.dispose());
+    const errors = [];
+    await session.bindExtensions({ onError: error => errors.push(error) });
+    assert.equal(session.model.provider, model.provider);
+    await session.prompt('check the clock');
+    assert.deepEqual(errors, []);
+    assert.equal(session.getLastAssistantText(), 'offline response', session.messages.at(-1).errorMessage);
+    assert.equal(bodies.length, 2);
+    for (const body of bodies) {
+      assert.equal(body.service_tier, 'priority');
+      assert.equal(body.reasoning.effort, 'disabled');
+      assert.ok(body.input.some(item => item.tools?.some(tool => tool.name === 'persistent_clock')));
+      assert.ok(body.input.some(item => item.role === 'developer' && item.content.includes('Persistent mode')));
+      assert.ok(!body.input.some(item => item.type === 'configuration_update' && item.reasoning?.effort));
+    }
+    const result = bodies[1].input.find(item => item.type === 'function_call_output');
+    assert.ok(JSON.parse(result.output).remainingSeconds > 0);
+  }
 });

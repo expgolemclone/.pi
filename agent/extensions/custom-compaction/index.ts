@@ -16,7 +16,6 @@ export default function (pi: ExtensionAPI) {
 
       const { preparation, customInstructions, signal } = event;
       const { messagesToSummarize, turnPrefixMessages, previousSummary } = preparation;
-      const reasoning = pi.getThinkingLevel();
 
       const settings = SettingsManager.inMemory(pi.getSettings());
       const context: Context = {
@@ -36,7 +35,6 @@ export default function (pi: ExtensionAPI) {
       };
       const options: SimpleStreamOptions = {
         ...settings.getProviderRetrySettings(),
-        reasoning: reasoning === "off" ? undefined : reasoning,
         onPayload: fastModePayload,
         signal,
         cacheRetention: "none",

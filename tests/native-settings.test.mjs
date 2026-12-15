@@ -25,9 +25,8 @@ function fixture(t) {
   const agentDir = join(home, '.pi/agent');
   mkdirSync(join(agentDir, 'extensions'), { recursive: true });
   writeFileSync(join(agentDir, 'AGENTS.md'), '# Fixture instructions\n');
-  cpSync(join(root, 'agent/settings.json'), join(agentDir, 'settings.json'));
   if (existsSync(join(root, 'agent/models.json'))) cpSync(join(root, 'agent/models.json'), join(agentDir, 'models.json'));
-  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ ...config, extensions: [],
+  writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ ...config, extensions: [], packages: [],
     enableInstallTelemetry: false, cacheWarming: 'off', defaultProjectTrust: 'never' }));
   writeFileSync(join(agentDir, 'auth.json'), JSON.stringify({ openai: {
     type: 'oauth', access: 'fixture-oauth-access', refresh: 'fixture-refresh', expires: 9999999999999,
@@ -73,13 +72,12 @@ function cliFixture(t) {
   return f;
 }
 
-test('real CLI uses the native model and thinking defaults without shared settings or an OAuth gate', t => {
+test('real CLI uses the configured model without an OAuth gate', t => {
   const f = cliFixture(t);
   const settings = SettingsManager.create(f.home, f.agentDir);
   assert.equal(settings.getDefaultProvider(), config.defaultProvider);
   assert.equal(settings.getDefaultModel(), config.defaultModel);
-  assert.equal(settings.getDefaultThinkingLevel(), config.defaultThinkingLevel);
-  assert.match(f.run().stderr, new RegExp(`selection:${config.defaultModel}:${config.defaultThinkingLevel}`));
+  assert.ok(f.run().stderr.includes(`selection:${config.defaultModel}:`));
 });
 
 test('real CLI explicit model and thinking choices are not reset before input', t => {
@@ -98,7 +96,6 @@ test('real CLI preserves the model and thinking restored from a session', t => {
 
 test('normal and custom-compaction OAuth requests always use priority for the default model', async t => {
   const f = fixture(t);
-  cpSync(join(sdk.getAgentDir(), 'models-store.json'), join(f.agentDir, 'models-store.json'));
   const bodies = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.ok(String(url).startsWith('https://api.openai.com/v1/responses'), `Unexpected network request: ${url}`);
@@ -154,6 +151,7 @@ test('normal and custom-compaction OAuth requests always use priority for the de
     const result = await handler({ preparation, reason, signal: new AbortController().signal }, ctx);
     assert.equal(result.compaction.summary, 'fixture checkpoint');
     assert.equal(result.compaction.usage.totalTokens, 30);
+    assert.equal(bodies.at(-1).reasoning?.effort, undefined);
     const instruction = bodies.at(-1).input.find(item => item.role === 'developer' || item.role === 'system');
     assert.equal(instruction.content, prompt);
   }

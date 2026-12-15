@@ -6,6 +6,8 @@
 !/agent/AGENTS.md
 !/agent/mcp.json
 !/agent/settings.json
+!/agent/pi-codex-persistent.enabled
+!/agent/pi-codex-persistent.json
 !/agent/sounds/
 /agent/sounds/*
 !/agent/sounds/ready.wav

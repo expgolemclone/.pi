@@ -496,7 +496,7 @@ test('real Pi restores the correct Windows Terminal even from an inactive tab', 
   cpSync(join(root, 'agent/sounds'), join(agentDir, 'sounds'), { recursive: true });
   const config = JSON.parse(readFileSync(join(root, 'agent/settings.json'), 'utf8'));
   const fixturePath = join(directory, 'fixture.ts');
-  const settings = JSON.stringify({ ...config, extensions: [fixturePath], lastChangelogVersion: sdk.VERSION,
+  const settings = JSON.stringify({ ...config, extensions: [fixturePath], packages: [], lastChangelogVersion: sdk.VERSION,
     enableInstallTelemetry: false, cacheWarming: 'off', defaultProjectTrust: 'never' });
   writeFileSync(join(agentDir, 'settings.json'), settings);
   writeFileSync(join(agentDir, 'auth.json'), JSON.stringify({ openai: {
