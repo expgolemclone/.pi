@@ -42,7 +42,9 @@
 
 - `grep` ツールと `grep` コマンドは禁止.
 - 画像生成と subagent は禁止.
-- Playwright 組み込みブラウザは使わず, Chrome の default プロファイルを使う. リモートデバッグの接続と再接続は自分で行う. 接続前に最小化中を含めて通常ウィンドウがなければ先に開く. 接続後は切断しない.
+- Playwright 組み込みブラウザは使わず, Chrome の default プロファイルを使う. 接続前に最小化中を含めて通常ウィンドウがなければ自分で開く.
+- 全 session で `C:/dev` の `playwright-cli -s=chrome` を共有する. 初回と切断時は `mise exec -- pwsh -NoProfile -File "$HOME/.pi/tools/chrome-session.ps1"` で接続する. 個別の `attach`, `connectOverCDP`, CDP への直接接続は禁止する. 共有接続は切断しない.
+- `run-code` では作業ごとに自分のウィンドウを識別し, 選択中のタブに依存しない. 別プロセスからは同スクリプトが返す Playwright endpoint に `chromium.connect` する.
 - ブラウザ操作はCloudflareに弾かれないように, 人間らしい操作方法をすること.
 - 対話的な GUI 操作はコンテキスト消費を抑えるため制限する. test, MCP, CLI 等の既存プログラムによる GUI 操作は OS レベルを含め許可不要とし, GUI を理由に skip しない. 既存プログラムで代替できる対話的 GUI 操作と新規 OS レベル GUI 自動化は禁止し, それ以外の GUI 操作は明示許可を取る.
 - test, MCP, CLI 経由も含め, AI の作業用ウィンドウは生成時から最小化を維持する. やむを得ない場合に限り, 作業全体で1回だけ一瞬の通常表示を許容し, 直ちに最小化する. 前面表示とフォーカスの奪取は禁止する.

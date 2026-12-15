@@ -35,5 +35,6 @@
 !/tests/support/notification-window.ps1
 !/tools/
 /tools/*
+!/tools/chrome-session.ps1
 !/tools/preview-sound.mjs
 !/tools/restore-pi-sessions.ps1
