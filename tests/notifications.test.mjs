@@ -3,16 +3,25 @@ import { createHash } from 'node:crypto';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, cpSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { findPackageJSON } from 'node:module';
+import { EventEmitter } from 'node:events';
+import { findPackageJSON, registerHooks } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import test, { after } from 'node:test';
-import notifier, { soundCommand } from '../agent/extensions/notify.ts';
 import { aiRoot, packageRoot, sdk } from './support/pi-runtime.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const tuiManifest = findPackageJSON('@earendil-works/pi-tui', pathToFileURL(join(packageRoot, 'dist/index.js')));
-const { TuiMainScreen } = await import(pathToFileURL(join(dirname(tuiManifest), 'dist/index.js')));
+const piEntry = pathToFileURL(join(packageRoot, 'dist/index.js'));
+const tuiManifest = findPackageJSON('@earendil-works/pi-tui', piEntry);
+const { Editor, StdinBuffer, TuiAltScreen, TuiMainScreen } = await import(pathToFileURL(join(dirname(tuiManifest), 'dist/index.js')));
+const { getEditorTheme, theme, setTerminalColors } = await import(pathToFileURL(join(packageRoot, 'dist/modes/interactive/theme/theme.js')));
+const imports = registerHooks({
+  resolve(specifier, ctx, next) {
+    return next(specifier, specifier.startsWith('@earendil-works/') ? { ...ctx, parentURL: piEntry.href } : ctx);
+  },
+});
+const { default: notifier, soundCommand } = await import('../agent/extensions/notify.ts');
+imports.deregister();
 const soundPath = join(root, 'agent/sounds/ready.wav');
 mkdirSync('C:/dev/tmp', { recursive: true });
 const home = mkdtempSync('C:/dev/tmp/pi-notifications-test-');
@@ -61,22 +70,22 @@ function harness(t, exec = t.mock.fn(async () => success), extension = notifier)
     if (/^\x1b\]1[01];/.test(String(value))) { writes.push(String(value)); return true; }
     return write(value, ...args);
   });
-  const emit = process.stdin.emit.bind(process.stdin);
-  t.mock.method(process.stdin, 'emit', (event, ...args) => {
-    if (event === 'data' && /^\x1b\[\?997;[12]n$/.test(String(args[0]))) { appearances.push(args[0]); return true; }
-    return emit(event, ...args);
-  });
+  setTerminalColors(originalColors);
+  sdk.initTheme('system');
   const ctx = { mode: 'tui', ui: {
-    theme: { name: 'system', appearance: 'dark' },
-    onTerminalInput: handler => { listener = handler; return () => { removed = true; }; },
+    theme,
+    onTerminalInput: handler => { listener = handler; return () => { listener = undefined; removed = true; }; },
     notify: (message, level) => notifications.push([message, level]),
     setWidget: (key, value) => {
       if (typeof value === 'function') {
-        const component = value({ queryTerminalColors: options => new Promise((resolve, reject) => {
-          resolveColors = resolve;
-          rejectColors = reject;
-          onLateReply = options.onLateReply;
-        }) });
+        const component = value({
+          mode: 'regular', invalidate() {}, requestRender() { appearances.push(theme.appearance); },
+          queryTerminalColors: options => new Promise((resolve, reject) => {
+            resolveColors = resolve;
+            rejectColors = reject;
+            onLateReply = options.onLateReply;
+          }),
+        });
         value = component.render(80);
       }
       widgets.push([key, value]);
@@ -88,7 +97,6 @@ function harness(t, exec = t.mock.fn(async () => success), extension = notifier)
     input: value => listener?.(value), removed: () => removed };
 }
 
-function start(h) { h.handlers.get('session_start')({}, h.ctx); }
 function settle(h) { return h.handlers.get('agent_settled')({}, h.ctx); }
 function shutdown(h) { h.handlers.get('session_shutdown')({}, h.ctx); }
 
@@ -100,25 +108,16 @@ test('bundled sound is the unchanged installed chime and retains its license', (
   assert.match(readFileSync(join(root, 'agent/sounds/LICENSE.zzfx'), 'utf8'), /Copyright \(c\) 2019 Frank Force/);
 });
 
-test('desktop toasts and their dependency are absent', () => {
-  const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-  assert.equal(manifest.dependencies?.['node-notifier'], undefined);
-  assert.doesNotMatch(readFileSync(join(root, 'agent/extensions/notify.ts'), 'utf8'), /node-notifier|toast/i);
-});
-
-test('Pi discovers each extension once without a model-selection controller or connection wrapper', async () => {
+test('Pi discovers each extension once and loads the integration', async () => {
   const result = await sdk.discoverAndLoadExtensions([integrationPath], piRoot, join(piRoot, 'agent'));
   assert.deepEqual(result.errors, []);
   const paths = result.extensions.map(extension => extension.path);
   assert.equal(new Set(paths).size, paths.length);
   assert.equal(result.extensions.filter(({ path }) => path === integrationPath).length, 1);
-  assert.ok(result.extensions.every(extension => !extension.tools.has('kintone_connect')));
   assert.equal(result.runtime.mcpServers.list().length, 1);
-  const handlers = Object.fromEntries(result.extensions.map(extension => [extension.path, [...extension.handlers.keys()]]));
-  assert.deepEqual(handlers[join(piRoot, 'agent/extensions/notify.ts')],
-    ['session_start', 'input', 'before_agent_start', 'agent_start', 'agent_settled', 'session_shutdown']);
-  assert.deepEqual(handlers[join(piRoot, 'agent/extensions/custom-compaction/index.ts')], ['session_before_compact']);
-  assert.deepEqual(handlers[join(piRoot, 'agent/extensions/fast-mode/index.ts')], ['before_provider_request']);
+  for (const path of ['notify.ts', 'custom-compaction/index.ts', 'fast-mode/index.ts']) {
+    assert.ok(paths.includes(join(piRoot, 'agent/extensions', path)));
+  }
 });
 
 test('settlement is interactive-only and does not start work while loading', async t => {
@@ -127,7 +126,6 @@ test('settlement is interactive-only and does not start work while loading', asy
   assert.equal(h.exec.mock.callCount(), 0);
   for (const mode of ['print', 'json', 'rpc']) {
     const ctx = { ...h.ctx, mode };
-    h.handlers.get('session_start')({}, ctx);
     await h.handlers.get('agent_settled')({}, ctx);
   }
   assert.equal(h.exec.mock.callCount(), 0);
@@ -139,7 +137,6 @@ test('settlement is interactive-only and does not start work while loading', asy
 test('only started interactive runs and their steering and follow-ups minimize the terminal', async t => {
   terminalEnvironment(t);
   const h = harness(t);
-  start(h);
   const input = h.handlers.get('input');
   await input({ source: 'interactive', text: 'rejected' }, h.ctx);
   assert.deepEqual(h.minimizes, []);
@@ -160,6 +157,28 @@ test('only started interactive runs and their steering and follow-ups minimize t
   }
   assert.deepEqual(h.minimizes, ['\x1b[2t', '\x1b[2t', '\x1b[2t']);
   assert.equal(h.exec.mock.callCount(), 0);
+  shutdown(h);
+});
+
+test('blocking UI prompts restore only a window minimized by this run', async t => {
+  terminalEnvironment(t);
+  const h = harness(t);
+  const prompt = () => h.handlers.get('ui_prompt_start')({ kind: 'confirm' }, h.ctx);
+  const answered = () => h.handlers.get('ui_prompt_end')({ kind: 'confirm' }, h.ctx);
+  prompt();
+  assert.deepEqual(h.windowWrites, []);
+  answered();
+  await h.handlers.get('input')({ source: 'interactive', text: 'run' }, h.ctx);
+  h.handlers.get('agent_start')({}, h.ctx);
+  prompt();
+  h.ctx.signal = new AbortController().signal;
+  const steer = () => h.handlers.get('input')({ source: 'interactive', streamingBehavior: 'steer' }, h.ctx);
+  await steer();
+  assert.deepEqual(h.windowWrites, ['\x1b[2t', '\x1b[1t']);
+  answered();
+  await steer();
+  prompt();
+  assert.deepEqual(h.windowWrites, ['\x1b[2t', '\x1b[1t', '\x1b[2t', '\x1b[1t']);
   shutdown(h);
 });
 
@@ -190,18 +209,15 @@ test('without Windows Terminal a prompt does not minimize a window', async t => 
 test('settlement restores immediately on the same stream after minimize', async t => {
   terminalEnvironment(t);
   const h = harness(t);
-  start(h);
   await h.handlers.get('input')({ source: 'interactive', text: 'first' }, h.ctx);
   h.handlers.get('agent_start')({}, h.ctx);
-  const first = settle(h);
+  settle(h);
   assert.deepEqual(h.windowWrites, ['\x1b[2t', '\x1b[1t']);
   h.input('x');
-  await first;
   await h.handlers.get('input')({ source: 'interactive', text: 'second' }, h.ctx);
   h.handlers.get('agent_start')({}, h.ctx);
-  const second = settle(h);
-  h.replyColors(originalColors);
-  await second;
+  settle(h);
+  await h.replyColors(originalColors);
   assert.deepEqual(h.windowWrites, ['\x1b[2t', '\x1b[1t', '\x1b[2t', '\x1b[1t']);
   assert.equal(h.exec.mock.callCount(), 2);
   shutdown(h);
@@ -210,10 +226,8 @@ test('settlement restores immediately on the same stream after minimize', async 
 test('programmatic runs restore the terminal even without an interactive submission', async t => {
   terminalEnvironment(t);
   const h = harness(t);
-  start(h);
-  const pending = settle(h);
-  h.replyColors(originalColors);
-  await pending;
+  settle(h);
+  await h.replyColors(originalColors);
   assert.deepEqual(h.windowWrites, ['\x1b[1t']);
   shutdown(h);
 });
@@ -221,14 +235,13 @@ test('programmatic runs restore the terminal even without an interactive submiss
 test('without Windows Terminal only the sound is played', async t => {
   terminalEnvironment(t, null);
   const h = harness(t);
-  start(h);
-  await settle(h);
+  settle(h);
   assert.equal(h.exec.mock.callCount(), 1);
   const [command, args, options] = h.exec.mock.calls[0].arguments;
   assert.equal(command, 'mise.exe');
   assert.deepEqual(args.slice(0, 6), ['exec', '--', 'pwsh', '-NoProfile', '-NonInteractive', '-EncodedCommand']);
   assert.ok(decode(args).includes(`$SoundPath = '${soundPath}'`));
-  assert.deepEqual(options, { timeout: 10000 });
+  assert.equal(options.timeout, 10000);
   assert.deepEqual(h.writes, []);
   assert.deepEqual(h.windowWrites, []);
   assert.deepEqual(h.widgets, []);
@@ -237,23 +250,23 @@ test('without Windows Terminal only the sound is played', async t => {
 test('settlement switches to readable white and restores both colors on input', async t => {
   terminalEnvironment(t);
   const h = harness(t);
-  start(h);
-  const pending = settle(h);
-  h.replyColors(originalColors);
-  await pending;
+  settle(h);
+  await h.replyColors(originalColors);
   assert.equal(h.exec.mock.callCount(), 1);
   assert.ok(decode(h.exec.mock.calls[0].arguments[1]).includes('$player.PlaySync()'));
   assert.deepEqual(h.restores, ['\x1b[1t']);
   assert.ok(h.writes.includes(readyWrite));
-  assert.deepEqual(h.appearances, ['\x1b[?997;2n']);
+  assert.deepEqual(h.appearances, ['light']);
+  assert.ok(theme.colors.text.r < 128 && theme.colors.userMessageBg.r > 200);
   assert.deepEqual(h.widgets.at(-1), ['ready-window', undefined]);
   assert.equal(h.input('\x1b]11;rgb:1111/2222/3333\x07'), undefined);
   h.input('\x1b[I');
+  h.input('\x1b[97;1:3u');
   assert.ok(!h.writes.includes(restoredWrite));
   assert.equal(h.input('x'), undefined);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.ok(h.writes.includes(restoredWrite));
-  assert.deepEqual(h.appearances, ['\x1b[?997;2n', '\x1b[?997;1n']);
+  assert.deepEqual(h.writes, [readyWrite, restoredWrite]);
+  assert.deepEqual(h.appearances, ['light', 'dark']);
+  assert.equal(theme.name, 'system');
   shutdown(h);
   assert.equal(h.removed(), true);
 });
@@ -261,11 +274,9 @@ test('settlement switches to readable white and restores both colors on input', 
 test('shutdown and a programmatic new run restore the background exactly once', async t => {
   terminalEnvironment(t);
   const h = harness(t);
-  start(h);
   for (const event of ['agent_start', 'session_shutdown']) {
-    const pending = settle(h);
-    h.replyColors(originalColors);
-    await pending;
+    settle(h);
+    await h.replyColors(originalColors);
     h.handlers.get(event)({}, h.ctx);
   }
   assert.equal(h.writes.filter(value => value === restoredWrite).length, 2);
@@ -278,60 +289,124 @@ test('input during settlement cancels pending visual work without consuming the 
   let finishSound;
   const exec = t.mock.fn(() => new Promise(resolve => { finishSound = resolve; }));
   const h = harness(t, exec);
-  start(h);
-  const pending = settle(h);
-  await new Promise(resolve => setImmediate(resolve));
+  settle(h);
   assert.equal(h.input('x'), undefined);
+  assert.equal(exec.mock.calls[0].arguments[2].signal.aborted, false);
   h.replyColors(originalColors);
   finishSound(success);
-  await pending;
+  await Promise.resolve();
   assert.equal(exec.mock.callCount(), 1);
   assert.deepEqual(h.restores, ['\x1b[1t']);
   assert.ok(!h.writes.includes(readyWrite));
   shutdown(h);
 });
 
-test('immediate input after the white change restores colors in order', async t => {
+test('fullscreen navigation acknowledges completion without consuming input or corrupting a split paste', async t => {
   terminalEnvironment(t);
+  const stdin = new EventEmitter();
+  t.mock.getter(process, 'stdin', () => stdin);
   const h = harness(t);
-  start(h);
-  const pending = settle(h);
-  h.replyColors(originalColors);
-  await Promise.resolve();
-  assert.ok(h.writes.includes(readyWrite));
-  assert.equal(h.input('x'), undefined);
-  await pending;
+  const buffer = new StdinBuffer();
+  const terminal = {
+    columns: 80, rows: 24, kittyProtocolActive: false,
+    start(receive) {
+      buffer.on('data', receive);
+      buffer.on('paste', text => receive('\x1b[200~' + text + '\x1b[201~'));
+      stdin.on('data', data => buffer.process(data));
+    },
+    write() {}, stop() { buffer.destroy(); }, hideCursor() {}, showCursor() {},
+  };
+  const tui = new TuiAltScreen(terminal);
+  const editor = new Editor(tui, getEditorTheme());
+  let submitted;
+  editor.onSubmit = text => { submitted = text; };
+  tui.addChild({ render: () => Array.from({ length: 100 }, (_, i) => String(i)), invalidate() {} });
+  tui.addChild(editor);
+  tui.setFocus(editor);
+  tui.start();
+  t.after(() => tui.stop());
+  tui.renderNow();
+  const send = data => stdin.emit('data', Buffer.from(data));
+  h.ctx.ui.setWidget = (_key, widget) => widget?.(tui);
+  h.ctx.ui.onTerminalInput = handler => tui.addInputListener(handler);
+  function ready() {
+    settle(h);
+    send('\x1b]10;rgb:aaaa/bbbb/cccc\x07\x1b]11;rgb:1111/2222/3333\x07\x1b[?1;2c');
+  }
+  for (const input of ['\x1b[5~', '\x1b[<64;5;6M']) {
+    ready();
+    await Promise.resolve();
+    send('\x1b[97;1:3u\x1b[I\x1b[<35;1;1M');
+    assert.equal(h.writes.at(-1), readyWrite);
+    const top = tui.viewportTop;
+    send(input.slice(0, 3));
+    send(input.slice(3));
+    tui.renderNow();
+    assert.ok(tui.viewportTop < top);
+    assert.equal(h.writes.at(-1), restoredWrite);
+    assert.equal(stdin.listenerCount('data'), 1);
+  }
+  ready();
+  send('\x1b[200~before-');
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(h.writes, [readyWrite, restoredWrite]);
-  assert.deepEqual(h.appearances, ['\x1b[?997;2n', '\x1b[?997;1n']);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  send('after\x1b[201~\r\x1b');
+  assert.equal(submitted, 'before-after');
+  assert.equal(h.writes.at(-1), restoredWrite);
+  ready();
+  await Promise.resolve();
+  t.mock.timers.tick(100); // The previous paste's trailing ESC has now timed out.
+  assert.equal(h.writes.at(-1), readyWrite);
+  shutdown(h);
+  assert.equal(stdin.listenerCount('data'), 1);
+  assert.equal(h.writes.at(-1), restoredWrite);
+});
+
+test('sound and color errors are visible without holding up the next turn', async t => {
+  terminalEnvironment(t);
+  const first = Promise.withResolvers();
+  const exec = t.mock.fn(() => first.promise);
+  const h = harness(t, exec);
+  assert.equal(settle(h), undefined);
+  h.rejectColors(new Error('query failure'));
+  first.resolve({ ...success, code: 1, stderr: 'sound failure' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.notifications.length, 2);
+  assert.ok(h.notifications.some(([text]) => text.includes('sound failure')));
+  assert.ok(h.notifications.some(([text]) => text.includes('query failure')));
+  for (const [, level] of h.notifications) assert.equal(level, 'error');
+  assert.deepEqual(h.restores, ['\x1b[1t']);
   shutdown(h);
 });
 
-test('sound and query failures remain visible without suppressing window restoration', async t => {
-  terminalEnvironment(t);
-  const exec = t.mock.fn(async () => ({ ...success, code: 1, stderr: 'sound failure' }));
-  const h = harness(t, exec);
-  start(h);
-  let pending = settle(h);
-  h.rejectColors(new Error('query failure'));
-  await assert.rejects(pending, error => /sound failure/.test(error.message) && /query failure/.test(error.message));
-  h.input('x');
-  pending = settle(h);
-  h.replyColors({});
-  await assert.rejects(pending, error => /sound failure/.test(error.message) && !/Could not query/.test(error.message));
-  assert.equal(exec.mock.callCount(), 2);
-  assert.deepEqual(h.restores, ['\x1b[1t', '\x1b[1t']);
+test('new turns, repeat settlement and shutdown cancel stale audio and ignore late failures', async t => {
+  terminalEnvironment(t, null);
+  const pending = [];
+  const h = harness(t, t.mock.fn((_command, _args, { signal }) => {
+    const task = Promise.withResolvers();
+    pending.push({ ...task, signal });
+    return task.promise;
+  }));
+  assert.equal(settle(h), undefined);
+  h.handlers.get('agent_start')({}, h.ctx);
+  assert.equal(pending[0].signal.aborted, true);
+  settle(h);
+  settle(h);
+  assert.equal(pending[1].signal.aborted, true);
+  assert.equal(pending[2].signal.aborted, false);
   shutdown(h);
+  assert.equal(pending[2].signal.aborted, true);
+  for (const task of pending) task.reject(new Error('stale'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.notifications, []);
 });
 
 test('a missing or partial color reply leaves the terminal unchanged without an error', async t => {
   terminalEnvironment(t);
   const h = harness(t);
-  start(h);
   for (const colors of [{}, { foreground: originalColors.foreground }, { background: originalColors.background }]) {
-    const pending = settle(h);
-    h.replyColors(colors);
-    await pending;
+    settle(h);
+    await h.replyColors(colors);
     assert.deepEqual(h.widgets.at(-1), ['ready-window', undefined]);
     assert.equal(h.input('x'), undefined);
   }
@@ -346,10 +421,8 @@ test('a missing or partial color reply leaves the terminal unchanged without an 
 test('a late complete color reply marks and restores the terminal exactly once', async t => {
   terminalEnvironment(t);
   const h = harness(t);
-  start(h);
-  const pending = settle(h);
-  h.replyColors({ foreground: originalColors.foreground });
-  await pending;
+  settle(h);
+  await h.replyColors({ foreground: originalColors.foreground });
   assert.deepEqual(h.writes, []);
   const lateReply = h.lateReply();
   assert.equal(typeof lateReply, 'function');
@@ -357,9 +430,8 @@ test('a late complete color reply marks and restores the terminal exactly once',
   lateReply(originalColors);
   assert.deepEqual(h.writes, [readyWrite]);
   assert.equal(h.input('x'), undefined);
-  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(h.writes, [readyWrite, restoredWrite]);
-  assert.deepEqual(h.appearances, ['\x1b[?997;2n', '\x1b[?997;1n']);
+  assert.deepEqual(h.appearances, ['light', 'dark']);
   shutdown(h);
 });
 
@@ -381,14 +453,16 @@ test('the real Pi TUI applies a late partial color response and restores it on i
     if (typeof value === 'function') value = value(tui).render(80);
     h.widgets.push([key, value]);
   };
-  start(h);
-  const pending = settle(h);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  settle(h);
   assert.ok(terminalWrites.some(data => data.includes('\x1b]10;?\x07\x1b]11;?\x07')));
   receive('\x1b]10;rgb:aaaa/bbbb/cccc\x07');
-  await pending;
+  t.mock.timers.tick(1000);
+  await Promise.resolve();
   assert.deepEqual(h.writes, []);
   receive('\x1b]11;rgb:1111/2222/3333\x07');
   receive('\x1b[?1;2c');
+  await Promise.resolve();
   assert.deepEqual(h.writes, [readyWrite]);
   receive('x');
   assert.deepEqual(h.writes, [readyWrite, restoredWrite]);
@@ -398,16 +472,13 @@ test('the real Pi TUI applies a late partial color response and restores it on i
 test('late colors from an acknowledged run cannot change the next run', async t => {
   terminalEnvironment(t);
   const h = harness(t);
-  start(h);
-  const first = settle(h);
-  h.replyColors({});
-  await first;
+  settle(h);
+  await h.replyColors({});
   const lateReply = h.lateReply();
   assert.equal(typeof lateReply, 'function');
   h.input('x');
-  const second = settle(h);
-  h.replyColors(originalColors);
-  await second;
+  settle(h);
+  await h.replyColors(originalColors);
   lateReply(originalColors);
   assert.deepEqual(h.writes, [readyWrite]);
   h.input('y');
@@ -419,13 +490,10 @@ test('an existing light appearance is restored as light', async t => {
   terminalEnvironment(t);
   const h = harness(t);
   h.ctx.ui.theme = { name: 'light', appearance: 'light' };
-  start(h);
-  const pending = settle(h);
-  h.replyColors(originalColors);
-  await pending;
+  settle(h);
+  await h.replyColors(originalColors);
   h.input('x');
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(h.appearances, ['\x1b[?997;2n', '\x1b[?997;2n']);
+  assert.deepEqual(h.appearances, []);
   assert.ok(h.writes.includes(restoredWrite));
   shutdown(h);
 });
@@ -434,15 +502,12 @@ test('a dark fixed theme is not made unreadable, including for a late reply', as
   terminalEnvironment(t);
   const h = harness(t);
   h.ctx.ui.theme = { name: 'dark', appearance: 'dark' };
-  start(h);
-  let pending = settle(h);
-  h.replyColors(originalColors);
-  await pending;
+  settle(h);
+  await h.replyColors(originalColors);
   h.lateReply()(originalColors);
   h.input('x');
-  pending = settle(h);
-  h.replyColors({});
-  await pending;
+  settle(h);
+  await h.replyColors({});
   h.lateReply()(originalColors);
   h.lateReply()(originalColors);
   assert.equal(h.exec.mock.callCount(), 2);

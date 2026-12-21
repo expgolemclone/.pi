@@ -7,8 +7,7 @@ import test from 'node:test';
 import { aiRoot, packageRoot, sdk } from './support/pi-runtime.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const { ModelRegistry, ModelRuntime, SessionManager, SettingsManager } = sdk;
-const { loadExtensions } = await import(pathToFileURL(join(packageRoot, 'dist/core/extensions/loader.js')));
+const { ModelRuntime, SessionManager, SettingsManager } = sdk;
 const config = JSON.parse(readFileSync(join(root, 'agent/settings.json'), 'utf8'));
 const moduleUrl = path => JSON.stringify(pathToFileURL(path).href);
 
@@ -118,42 +117,29 @@ test('normal and custom-compaction OAuth requests always use priority for the de
   });
   const runtime = await ModelRuntime.create({ authPath: join(f.agentDir, 'auth.json'),
     modelsPath: join(f.agentDir, 'models.json'), allowModelNetwork: false });
-  const registry = new ModelRegistry(runtime);
-  const model = registry.find('openai', config.defaultModel);
-  assert.ok(model);
-  assert.equal((await registry.getApiKeyAndHeaders(model)).apiKey, 'fixture-oauth-access');
-  const loaded = await loadExtensions([
-    join(root, 'agent/extensions/fast-mode/index.ts'), join(root, 'agent/extensions/custom-compaction/index.ts'),
-  ], f.home);
-  assert.deepEqual(loaded.errors, []);
-  let level = 'off';
-  loaded.runtime.getThinkingLevel = () => level;
-  loaded.runtime.getSettings = () => config;
-  const requestHandler = loaded.extensions.find(extension => extension.handlers.has('before_provider_request'))
-    .handlers.get('before_provider_request')[0];
-  for (const reasoning of ['off', 'max']) {
-    level = reasoning;
-    const response = await registry.streamSimple(model, {
-      systemPrompt: 'Normal agent prompt', messages: [{ role: 'user', content: 'fixture request', timestamp: 1 }],
-    }, { reasoning, maxRetries: 0, onPayload: payload => requestHandler({ payload }, { model }) }).result();
-    assert.equal(response.stopReason, 'stop', response.errorMessage);
+  const settingsManager = SettingsManager.inMemory({
+    ...SettingsManager.create(f.home, f.agentDir).getSettings(),
+    extensions: ['fast-mode', 'custom-compaction'].map(name => join(root, 'agent/extensions', name, 'index.ts')),
+    compaction: { keepRecentTokens: 1 }, retry: { enabled: false, provider: { maxRetries: 0 } },
+  });
+  const { session } = await sdk.createAgentSession({
+    cwd: f.home, agentDir: f.agentDir, modelRuntime: runtime, sessionManager: SessionManager.inMemory(f.home),
+    settingsManager, tools: [],
+  });
+  t.after(() => session.dispose());
+  const errors = [];
+  await session.bindExtensions({ onError: error => errors.push(error) });
+  for (const level of ['off', 'max']) {
+    session.setThinkingLevel(level);
+    await session.prompt('fixture request');
+    assert.equal(session.getLastAssistantText(), 'fixture checkpoint', session.messages.at(-1).errorMessage);
   }
-  assert.equal(bodies.length, 2);
-
-  const handler = loaded.extensions.find(extension => extension.handlers.has('session_before_compact'))
-    .handlers.get('session_before_compact')[0];
-  const preparation = { messagesToSummarize: [{ role: 'user', content: 'old task', timestamp: 1 }],
-    turnPrefixMessages: [], firstKeptEntryId: 'keep', tokensBefore: 5000, settings: { reserveTokens: 0 } };
-  const ctx = { model, modelRegistry: registry, ui: { notify: message => assert.fail(message) } };
-  const prompt = readFileSync(join(root, 'agent/extensions/custom-compaction/COMPACTION.md'), 'utf8').trim();
-  for (const [reason, thinking] of [['manual', 'off'], ['threshold', 'high'], ['overflow', 'max']]) {
-    level = thinking;
-    const result = await handler({ preparation, reason, signal: new AbortController().signal }, ctx);
-    assert.equal(result.compaction.summary, 'fixture checkpoint');
-    assert.equal(result.compaction.usage.totalTokens, 30);
-    assert.equal(bodies.at(-1).reasoning?.effort, undefined);
-    const instruction = bodies.at(-1).input.find(item => item.role === 'developer' || item.role === 'system');
-    assert.equal(instruction.content, prompt);
-  }
-  assert.equal(bodies.length, 5);
+  const checkpoint = await session.compact();
+  assert.equal(checkpoint.summary, 'fixture checkpoint');
+  assert.equal(checkpoint.usage.totalTokens, 30);
+  assert.equal(bodies.at(-1).reasoning?.effort, undefined);
+  const instruction = bodies.at(-1).input.find(item => item.role === 'developer' || item.role === 'system');
+  assert.equal(instruction.content, readFileSync(join(root, 'agent/extensions/custom-compaction/COMPACTION.md'), 'utf8').trim());
+  assert.equal(bodies.length, 3);
+  assert.deepEqual(errors, []);
 });

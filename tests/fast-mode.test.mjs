@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 import test from 'node:test';
 import settings from '../agent/settings.json' with { type: 'json' };
-import { aiRoot, packageRoot, sdk } from './support/pi-runtime.mjs';
+import { aiRoot, sdk } from './support/pi-runtime.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const fastPath = join(root, 'agent/extensions/fast-mode/index.ts');
 const compactionPath = join(root, 'agent/extensions/custom-compaction/index.ts');
-const { loadExtensions } = await import(pathToFileURL(join(packageRoot, 'dist/core/extensions/loader.js')));
+const { InMemoryCredentialStore, InMemoryModelsStore } = await import(pathToFileURL(join(aiRoot, 'dist/index.js')));
 const openai = await import(pathToFileURL(join(aiRoot, 'dist/api/openai-responses.js')));
 const codex = await import(pathToFileURL(join(aiRoot, 'dist/api/openai-codex-responses.js')));
 const codexToken = `header.${Buffer.from(JSON.stringify({
@@ -37,109 +37,185 @@ function completed(serviceTier, item = { type: 'message', id: 'offline-message',
   });
 }
 
-async function fixture(t, paths = [fastPath]) {
+async function fixture(t) {
   const dir = mkdtempSync('C:/dev/tmp/pi-fast-mode-test-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const loaded = await loadExtensions(paths, dir);
-  assert.deepEqual(loaded.errors, []);
   const auth = { type: 'oauth', refresh: 'offline-refresh', expires: 9999999999999 };
-  writeFileSync(join(dir, 'auth.json'), JSON.stringify({
-    openai: { ...auth, access: 'offline-access' }, 'openai-codex': { ...auth, access: codexToken },
-  }));
-  const runtime = await sdk.ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null,
-    allowModelNetwork: false });
+  const credentials = new InMemoryCredentialStore();
+  await credentials.modify('openai', () => ({ ...auth, access: 'offline-access' }));
+  await credentials.modify('openai-codex', () => ({ ...auth, access: codexToken }));
+  const modelsStore = new InMemoryModelsStore();
+  const runtime = await sdk.ModelRuntime.create({ credentials, modelsStore, modelsPath: null, allowModelNetwork: false });
   const registry = new sdk.ModelRegistry(runtime);
   const models = {
     openai: registry.find('openai', modelId),
     'openai-codex': registry.find('openai-codex', modelId),
   };
   assert.ok(models.openai && models['openai-codex']);
-  let level = 'max';
-  loaded.runtime.getThinkingLevel = () => level;
-  loaded.runtime.getSettings = () => ({});
-  const handler = loaded.extensions.find(extension => extension.handlers.has('before_provider_request'))
-    ?.handlers.get('before_provider_request')[0];
-  return { dir, loaded, runtime, registry, models, handler, setLevel: value => { level = value; } };
+  return { dir, runtime, registry, models, modelsStore };
 }
 
-test('priority applies at every thinking level only to matching model, provider and API requests', async t => {
-  const f = await fixture(t);
-  const model = f.models.openai;
-  const payload = { model: modelId, input: ['unchanged'], store: false };
-  for (const level of ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
-    f.setLevel(level);
-    assert.deepEqual(f.handler({ payload }, { model }), { ...payload, service_tier: 'priority' }, level);
-  }
-  assert.equal(Object.hasOwn(payload, 'service_tier'), false);
-  for (const other of [undefined, { ...model, id: 'other' }, { ...model, provider: 'other' },
-    { ...model, api: 'other' }]) {
-    assert.equal(f.handler({ payload }, { model: other }), undefined);
-  }
-  assert.equal(f.handler({ payload: { model: 'other' } }, { model: { ...model, id: 'other' } }), undefined);
-  for (const other of [null, 'text', [], { model: 'other' }, {}]) {
-    assert.equal(f.handler({ payload: other }, { model }), undefined);
-  }
-  assert.deepEqual(f.handler({ payload: { ...payload, service_tier: 'default' } }, { model }),
-    { ...payload, service_tier: 'priority' });
-});
+async function sessionFor(t, f, model, manager = sdk.SessionManager.inMemory(f.dir)) {
+  const settingsManager = sdk.SettingsManager.inMemory({
+    extensions: [fastPath, compactionPath], defaultTools: [], transport: 'sse',
+    cacheWarming: 'off', retry: { enabled: false, provider: { maxRetries: 0 } }, compaction: { keepRecentTokens: 1 },
+  });
+  const { session } = await sdk.createAgentSession({ cwd: f.dir, agentDir: f.dir, modelRuntime: f.runtime,
+    settingsManager, sessionManager: manager, model });
+  t.after(() => session.dispose());
+  const errors = [];
+  await session.bindExtensions({ onError: error => errors.push(error) });
+  t.after(() => assert.deepEqual(errors, []));
+  return session;
+}
 
-test('native OpenAI and Codex transports retain the hook after cross-provider routing', async t => {
+test('physical dispatch preserves native reasoning and charges the native tier even without an echo', async t => {
   const f = await fixture(t);
-  const requests = [];
-  const fetch = async (url, options) => {
-    const request = new Request(url, options);
-    const body = await requestBody(request);
-    requests.push({ host: new URL(request.url).host, body });
-    return completed(body.service_tier);
-  };
-  const cases = [
-    ['openai', 'openai', 'max'], ['openai', 'openai-codex', 'max'],
-    ['openai-codex', 'openai', 'max'], ['openai-codex', 'openai-codex', 'max'],
-    ['openai', 'openai-codex', 'high'], ['openai-codex', 'openai', 'off'],
-  ];
-  for (const [selected, target, level] of cases) {
-    f.setLevel(level);
-    const api = target === 'openai' ? openai : codex;
-    const result = await api.streamSimple(f.models[target], { systemPrompt: 'offline', messages: [userMessage] }, {
-      apiKey: target === 'openai' ? 'offline-openai' : codexToken,
-      fetch, transport: 'sse', reasoning: level, maxRetries: 0,
-      onPayload: payload => f.handler({ payload }, { model: f.models[selected] }),
+  f.registry.registerProvider('openai', { headers: { 'x-fixture': 'existing' } });
+  await sessionFor(t, f, f.models.openai);
+  const context = { messages: [userMessage] };
+  for (const [id, api] of [['openai', openai], ['openai-codex', codex]]) {
+    const model = f.models[id];
+    for (const [index, reasoning] of ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].entries()) {
+      const reportedTier = [undefined, 'default', 'priority', 'flex'][index % 4];
+      const requests = [];
+      const options = {
+        apiKey: id === 'openai' ? 'sk-offline' : codexToken, transport: 'sse', maxRetries: 0, reasoning,
+        maxTokens: 4096, toolChoice: 'none',
+        fetch: async (url, init) => {
+          requests.push(await requestBody(new Request(url, init)));
+          return completed(reportedTier);
+        },
+      };
+      const plain = await api.streamSimple(model, context, options).result();
+      const native = await api.stream(model, context, { ...options, serviceTier: 'priority' }).result();
+      const actual = await f.registry.streamSimple(model, context, options).result();
+      for (const result of [plain, native, actual]) assert.equal(result.stopReason, 'stop', result.errorMessage);
+      assert.deepEqual(requests[2], { ...requests[0], service_tier: 'priority' }, id + ' ' + reasoning);
+      assert.deepEqual(actual.usage.cost, native.usage.cost, id + ' ' + reportedTier);
+    }
+    await f.modelsStore.write(id, { models: [{ ...model, id: 'catalog-entry' }], lastModified: 9999999999999 });
+    await f.registry.refresh({ providers: [id], allowNetwork: false });
+    const other = f.registry.find(id, 'catalog-entry');
+    assert.ok(other, 'fast mode must keep the live provider catalog');
+    const result = await f.registry.streamSimple(other, context, {
+      transport: 'sse', maxRetries: 0,
+      fetch: async (url, init) => {
+        const request = new Request(url, init);
+        if (id === 'openai') assert.equal(request.headers.get('x-fixture'), 'existing');
+        const body = await requestBody(request);
+        assert.equal(body.model, other.id);
+        assert.equal(body.service_tier, undefined);
+        return completed();
+      },
     }).result();
     assert.equal(result.stopReason, 'stop', result.errorMessage);
-    assert.equal(requests.at(-1).host, target === 'openai' ? 'api.openai.com' : 'chatgpt.com');
-    assert.equal(requests.at(-1).body.model, modelId);
-    assert.equal(requests.at(-1).body.service_tier, 'priority');
+    const direct = await f.registry.stream(other, context, {
+      transport: 'sse', maxRetries: 0, serviceTier: 'flex',
+      fetch: async (url, init) => {
+        const body = await requestBody(new Request(url, init));
+        assert.equal(body.service_tier, 'flex');
+        return completed('flex');
+      },
+    }).result();
+    assert.equal(direct.stopReason, 'stop', direct.errorMessage);
   }
-  assert.equal(requests.length, cases.length);
 });
 
-test('custom compaction keeps the same policy after routing to Codex', async t => {
-  const f = await fixture(t, [fastPath, compactionPath]);
-  const handler = f.loaded.extensions.find(extension => extension.handlers.has('session_before_compact'))
-    .handlers.get('session_before_compact')[0];
+test('disabling fast mode on reload stops priority even if an account router retains the stream', async t => {
+  const f = await fixture(t);
+  const session = await sessionFor(t, f, f.models.openai);
+  const router = f.registry.getProvider('openai').streamSimple;
+  f.registry.registerProvider('openai', {
+    api: f.models.openai.api, streamSimple: (...args) => router(...args),
+  });
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push(await requestBody(new Request(url, init)));
+    return completed();
+  });
+  await session.prompt('first');
+  session.settingsManager.setExtensionPaths([compactionPath]);
+  await session.reload();
+  await session.prompt('second');
+  assert.deepEqual(requests.map(body => body.service_tier), ['priority', undefined]);
+});
+
+for (const target of ['openai', 'openai-codex']) {
+  test(`virtual routing to ${target} keeps priority on turns, compaction and tree summaries`, async t => {
+    const f = await fixture(t);
+    const manager = sdk.SessionManager.inMemory(f.dir);
+    const first = manager.appendMessage({ ...userMessage, content: 'retain this task '.repeat(100) });
+    f.runtime.registerVirtualModel({ provider: 'offline', id: 'route', name: 'Offline route',
+      route: () => ({ model: f.models[target], thinkingLevel: 'off' }) });
+    const session = await sessionFor(t, f, f.registry.find('offline', 'route'), manager);
+    const requests = [];
+    let connections = 0;
+    t.mock.property(globalThis, 'WebSocket', class {
+      constructor() { connections++; throw new Error('offline socket'); }
+    });
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      const request = new Request(url, init);
+      assert.equal(new URL(request.url).host, target === 'openai' ? 'api.openai.com' : 'chatgpt.com');
+      requests.push(await requestBody(request));
+      if (requests.length === 1) {
+        return Response.json({ error: { code: 'context_length_exceeded',
+          message: 'Your input exceeds the context window of this model' } }, { status: 400 });
+      }
+      return completed(undefined, requests.length === 2 ? {
+        type: 'message', id: 'refusal', role: 'assistant', status: 'completed',
+        content: [{ type: 'refusal', refusal: 'not a handoff' }],
+      } : undefined);
+    });
+    const diagnostics = [];
+    t.mock.method(process.stderr, 'write', text => { diagnostics.push(String(text)); return true; });
+    await session.prompt('continue');
+    assert.equal(session.model.provider, 'offline');
+    assert.match(diagnostics.join(''), /refus/i);
+    assert.equal(requests.length, 2, 'refused overflow summary must not trigger another turn');
+    assert.ok(!manager.getEntries().some(entry => entry.type === 'compaction'));
+    await session.prompt('try again');
+    assert.equal(session.getLastAssistantText(), 'offline response', session.messages.at(-1).errorMessage);
+    assert.match(JSON.stringify(requests[2].input), /retain this task/);
+    assert.doesNotMatch(JSON.stringify(requests[2].input), /not a handoff/);
+    const checkpoint = await session.compact();
+    assert.equal(checkpoint.summary, 'offline response');
+    assert.equal(connections, 0, 'SSE compaction must not attempt a WebSocket');
+    const { summaryEntry } = await session.navigateTree(first, { summarize: true });
+    assert.match(summaryEntry.summary, /offline response/);
+    assert.equal(requests.length, 5);
+    for (const body of requests) {
+      assert.equal(body.model, modelId);
+      assert.equal(body.service_tier, 'priority');
+    }
+    assert.deepEqual(checkpoint.usage.cost, summaryEntry.usage.cost);
+  });
+}
+
+test('an account switch can dispatch the native target without using the selected provider credentials', async t => {
+  const f = await fixture(t);
+  const session = await sessionFor(t, f, f.models.openai);
+  const target = f.models['openai-codex'];
+  const dispatch = f.registry.getProvider(target.provider).streamSimple;
+  f.registry.registerProvider('openai', {
+    api: f.models.openai.api,
+    streamSimple: (_model, context, options) => dispatch(target, context, { ...options, apiKey: codexToken }),
+  });
   const bodies = [];
-  const fetch = async (url, options) => {
-    const request = new Request(url, options);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const request = new Request(url, init);
     assert.equal(new URL(request.url).host, 'chatgpt.com');
-    const body = await requestBody(request);
-    bodies.push(body);
-    return completed(body.service_tier);
-  };
-  const ctx = {
-    model: f.models.openai,
-    modelRegistry: { streamSimple: (_model, context, options) => codex.streamSimple(f.models['openai-codex'], context,
-      { ...options, fetch, apiKey: codexToken, transport: 'sse', maxRetries: 0 }) },
-    ui: { notify: message => assert.fail(message) },
-  };
-  const preparation = { messagesToSummarize: [userMessage], turnPrefixMessages: [], firstKeptEntryId: 'keep',
-    tokensBefore: 100, settings: { reserveTokens: 0 } };
-  for (const level of ['max', 'high']) {
-    f.setLevel(level);
-    const result = await handler({ preparation, reason: 'manual', signal: new AbortController().signal }, ctx);
-    assert.equal(result.compaction.summary, 'offline response');
-    assert.equal(bodies.at(-1).service_tier, 'priority');
-    assert.equal(bodies.at(-1).reasoning?.effort, undefined);
-  }
+    assert.equal(request.headers.get('authorization'), 'Bearer ' + codexToken);
+    bodies.push(await requestBody(request));
+    return completed('default');
+  });
+  await session.prompt('task');
+  await session.prompt('continue');
+  const checkpoint = await session.compact();
+  assert.equal(checkpoint.summary, 'offline response');
+  assert.equal(bodies.length, 3);
+  for (const body of bodies) assert.equal(body.service_tier, 'priority');
+  assert.equal(bodies.at(-1).reasoning?.effort, undefined);
 });
 
 test('restored Astra sessions keep Persistent and priority through a clock call on either provider', async t => {

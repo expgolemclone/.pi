@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
@@ -22,7 +22,6 @@ async function fixture(t) {
   const agentDir = join(directory, 'agent');
   const bundle = join(agentDir, 'extensions/custom-compaction');
   cpSync(join(root, bundlePath), bundle, { recursive: true });
-  cpSync(join(root, 'agent/extensions/fast-mode'), join(agentDir, 'extensions/fast-mode'), { recursive: true });
   const extensionPath = join(bundle, 'index.ts');
   const promptPath = join(bundle, 'COMPACTION.md');
   const loaded = await loadExtensions([extensionPath], directory);
@@ -49,6 +48,7 @@ async function fixture(t) {
     stopReason: 'stop', content: [{ type: 'text', text: 'new checkpoint' }], usage: { totalTokens: 30 },
   };
   const ctx = {
+    hasUI: true,
     model: { provider: 'test', id: 'test', maxTokens: 8192 },
     modelRegistry: {
       streamSimple: (model, context, options) => {
@@ -86,8 +86,6 @@ for (const reason of ['manual', 'threshold', 'overflow']) {
     assert.equal(options.maxTokens, undefined);
     assert.equal(options.reasoning, undefined);
     assert.equal(options.cacheRetention, 'none');
-    assert.equal(typeof options.onPayload, 'function');
-    assert.equal(options.onPayload({ model: model.id }, model), undefined);
     assert.match(options.sessionId, /^[0-9a-f-]{36}$/);
     assert.deepEqual(f.notifications, []);
   });
@@ -103,7 +101,25 @@ test('split turns combine history and prefix once and keep custom instructions',
   assert.equal(input.conversation, '[User]: old request\n\n[User]: prefix request');
   assert.equal(input.customInstructions, 'include unresolved errors');
   assert.equal(f.requests.length, 1);
-  assert.equal(typeof f.requests[0].options.onPayload, 'function');
+});
+
+test('compaction honors transport, connection and idle limits, including disabled HTTP timeout', async t => {
+  const f = await fixture(t);
+  for (const [idle, provider, expected] of [
+    [375, undefined, 375], ['disabled', undefined, 2147483647], [375, 75, 75], [375, 0, 0],
+  ]) {
+    f.loaded.runtime.getSettings = () => ({
+      transport: 'sse', httpIdleTimeoutMs: idle, websocketConnectTimeoutMs: 25,
+      retry: { provider: { timeoutMs: provider, maxRetries: 2, maxRetryDelayMs: 50 } },
+    });
+    assert.ok((await f.handler(f.event, f.ctx)).compaction);
+    const { options } = f.requests.at(-1);
+    assert.equal(options.transport, 'sse');
+    assert.equal(options.timeoutMs, expected);
+    assert.equal(options.websocketConnectTimeoutMs, 25);
+    assert.equal(options.maxRetries, 2);
+    assert.equal(options.maxRetryDelayMs, 50);
+  }
 });
 
 test('initial compaction and prompt edits need no reload or independent output budget', async (t) => {
@@ -140,6 +156,30 @@ for (const content of [[], [{ type: 'text', text: '  ' }], [{ type: 'thinking', 
   });
 }
 
+test('overflow cannot replace the original request with a refusal or incomplete response normalized to stop', async t => {
+  const f = await fixture(t);
+  f.event.reason = 'overflow';
+  const refusal = { type: 'refusal', refusal: 'not a checkpoint' };
+  const item = { type: 'message', content: [{ type: 'output_text', text: 'partial' }, refusal] };
+  for (const [data, expected] of [
+    [{ type: 'response.refusal.delta', delta: refusal.refusal }, /refus/i],
+    [{ type: 'response.content_part.done', part: refusal }, /refus/i],
+    [{ type: 'response.output_item.done', item }, /refus/i],
+    [{ type: 'response.completed', response: { output: [item] } }, /refus/i],
+    [{ type: 'response.done', response: { output: [item] } }, /refus/i],
+    [{ type: 'response.incomplete', response: { output: [item] } }, /refus/i],
+    [{ type: 'response.incomplete', response: {} }, /did not complete/],
+    [{ type: 'response.done', response: { status: 'in_progress' } }, /in_progress/],
+  ]) {
+    f.ctx.modelRegistry.streamSimple = (_model, _context, options) => ({ result: async () => {
+      await options.onProviderStreamEvent(data);
+      return { stopReason: 'stop', content: [{ type: 'text', text: 'partial text' }] };
+    } });
+    assert.deepEqual(await f.handler(f.event, f.ctx), { cancel: true }, data.type);
+    assert.match(f.notifications.at(-1).text, expected);
+  }
+});
+
 test('missing/empty prompt and absent model cancel before a provider call', async (t) => {
   const f = await fixture(t);
   rmSync(f.promptPath);
@@ -165,6 +205,21 @@ test('provider exceptions and cancellation before/after generation cancel withou
     return { stopReason: 'stop', content: [{ type: 'text', text: 'must not persist' }] };
   } });
   assert.deepEqual(await f.handler({ ...f.event, signal: late.signal }, f.ctx), { cancel: true });
+  assert.equal(f.notifications.length, 1);
+  assert.match(f.notifications[0].text, /provider failed/);
+});
+
+test('without UI, failed compaction reports the reason on stderr but user cancellation is silent', async t => {
+  const f = await fixture(t);
+  f.ctx.hasUI = false;
+  const diagnostics = [];
+  t.mock.method(process.stderr, 'write', text => { diagnostics.push(String(text)); return true; });
+  f.setResponse({ stopReason: 'error', errorMessage: 'provider diagnostic', content: [] });
+  assert.deepEqual(await f.handler(f.event, f.ctx), { cancel: true });
+  assert.deepEqual(await f.handler({ ...f.event, signal: AbortSignal.abort() }, f.ctx), { cancel: true });
+  assert.equal(diagnostics.length, 1);
+  assert.match(diagnostics[0], /Custom compaction cancelled.*provider diagnostic/);
+  assert.deepEqual(f.notifications, []);
 });
 
 test('UI failure cannot cause a native prompt fallback', async (t) => {
@@ -175,18 +230,13 @@ test('UI failure cannot cause a native prompt fallback', async (t) => {
   assert.equal(f.requests.length, 0);
 });
 
-test('discovery registers compaction and fast mode once without a prompt command', async (t) => {
+test('Pi discovers the compaction handler without exposing its handoff as a prompt', async t => {
   const f = await fixture(t);
   const discovered = await discoverAndLoadExtensions([], f.directory, f.agentDir);
   assert.deepEqual(discovered.errors, []);
-  assert.equal(discovered.extensions.length, 2);
-  const compaction = discovered.extensions.find(extension => extension.handlers.has('session_before_compact'));
-  const fastMode = discovered.extensions.find(extension => extension.handlers.has('before_provider_request'));
-  assert.equal(compaction.handlers.get('session_before_compact').length, 1);
-  assert.equal(fastMode.handlers.get('before_provider_request').length, 1);
+  assert.equal(discovered.extensions[0].handlers.get('session_before_compact').length, 1);
   assert.deepEqual(loadPromptTemplates({ cwd: f.directory, agentDir: f.agentDir,
     promptPaths: [], includeDefaults: true }), { templates: [], diagnostics: [] });
-  assert.equal(existsSync(join(root, 'agent/COMPACTION.md')), false);
 });
 
 test('zero reserve does not disable manual compaction or impose a separate output limit', async (t) => {
@@ -244,6 +294,7 @@ for (const scenario of ['manual', 'threshold', 'incomplete', 'transient', 'retry
     faux.setResponses([
       ...(transient ? [(context, options) => {
         requests.push({ context, options });
+        options.onProviderStreamEvent({ type: 'response.refusal.delta', delta: 'discarded attempt' });
         return fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'terminated' });
       }] : []),
       (context, options) => {
