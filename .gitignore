@@ -19,6 +19,9 @@
 !/agent/extensions/fast-mode/
 /agent/extensions/fast-mode/*
 !/agent/extensions/fast-mode/index.ts
+!/agent/extensions/persistent/
+/agent/extensions/persistent/*
+!/agent/extensions/persistent/index.ts
 !/agent/extensions/custom-compaction/
 /agent/extensions/custom-compaction/*
 !/agent/extensions/custom-compaction/index.ts

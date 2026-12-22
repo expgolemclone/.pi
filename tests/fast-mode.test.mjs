@@ -218,49 +218,61 @@ test('an account switch can dispatch the native target without using the selecte
   assert.equal(bodies.at(-1).reasoning?.effort, undefined);
 });
 
-test('restored Astra sessions keep Persistent and priority through a clock call on either provider', async t => {
-  const f = await fixture(t);
-  const pkg = 'npm/node_modules/pi-codex-persistent';
-  cpSync(join(sdk.getAgentDir(), pkg), join(f.dir, pkg), { recursive: true });
-  for (const file of ['pi-codex-persistent.enabled', 'pi-codex-persistent.json']) {
-    cpSync(join(root, 'agent', file), join(f.dir, file));
-  }
-  t.mock.property(process, 'env', { ...process.env, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: f.dir });
-  const bodies = [];
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    const body = await requestBody(new Request(url, options));
-    bodies.push(body);
-    return completed(body.service_tier, bodies.length === 1 ? {
-      type: 'function_call', id: 'fc_clock', call_id: 'call_clock', name: 'persistent_clock', arguments: '{}',
-      status: 'completed',
-    } : undefined);
-  });
-  for (const model of Object.values(f.models)) {
-    bodies.length = 0;
-    const settingsManager = sdk.SettingsManager.inMemory({ packages: settings.packages, extensions: [fastPath],
-      defaultTools: [], transport: 'sse', cacheWarming: 'off', retry: { enabled: false } });
-    const sessionManager = sdk.SessionManager.inMemory(f.dir);
-    sessionManager.appendModelChange(model.provider, model.id);
-    sessionManager.appendThinkingLevelChange('max');
-    sessionManager.appendMessage(userMessage);
-    const { session } = await sdk.createAgentSession({ cwd: f.dir, agentDir: f.dir, modelRuntime: f.runtime,
-      settingsManager, sessionManager });
-    t.after(() => session.dispose());
-    const errors = [];
-    await session.bindExtensions({ onError: error => errors.push(error) });
-    assert.equal(session.model.provider, model.provider);
-    await session.prompt('check the clock');
-    assert.deepEqual(errors, []);
-    assert.equal(session.getLastAssistantText(), 'offline response', session.messages.at(-1).errorMessage);
-    assert.equal(bodies.length, 2);
-    for (const body of bodies) {
-      assert.equal(body.service_tier, 'priority');
-      assert.equal(body.reasoning.effort, 'disabled');
-      assert.ok(body.input.some(item => item.tools?.some(tool => tool.name === 'persistent_clock')));
-      assert.ok(body.input.some(item => item.role === 'developer' && item.content.includes('Persistent mode')));
-      assert.ok(!body.input.some(item => item.type === 'configuration_update' && item.reasoning?.effort));
+for (const provider of ['openai', 'openai-codex']) {
+  test(`Persistent keeps native prompts and priority through a clock call on restored ${provider} sessions`, async t => {
+    const f = await fixture(t);
+    t.mock.property(process, 'env', { ...process.env, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: f.dir });
+    const hasClock = body => body.input.some(item => item.tools?.some(tool => tool.name === 'persistent_clock'));
+    const prompt = body => [body.instructions, body.input.filter(item => item.content !== undefined)];
+    const bodies = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      const body = await requestBody(new Request(url, options));
+      bodies.push(body);
+      const call = hasClock(body) && !body.input.some(item => item.type === 'function_call_output');
+      return completed(body.service_tier, call ? {
+        type: 'function_call', id: 'fc_clock', call_id: 'call_clock', name: 'persistent_clock', arguments: '{}',
+        status: 'completed',
+      } : undefined);
+    });
+    async function restored() {
+      const manager = sdk.SessionManager.inMemory(f.dir);
+      manager.appendModelChange(provider, modelId);
+      manager.appendThinkingLevelChange('max');
+      manager.appendMessage(userMessage);
+      const session = await sessionFor(t, f, undefined, manager);
+      assert.equal(session.model.provider, provider);
+      return session;
     }
-    const result = bodies[1].input.find(item => item.type === 'function_call_output');
-    assert.ok(JSON.parse(result.output).remainingSeconds > 0);
-  }
-});
+
+    const native = await restored();
+    await native.prompt('check the clock');
+    assert.equal(bodies.length, 1);
+    const baseline = bodies[0];
+    for (const path of ['extensions/persistent', 'pi-codex-persistent.enabled', 'pi-codex-persistent.json']) {
+      cpSync(join(root, 'agent', path), join(f.dir, path), { recursive: true });
+    }
+    for (const fixed of [false, true]) {
+      bodies.length = 0;
+      const session = await restored();
+      if (fixed) {
+        await session.prompt('/persistent deadline 30m');
+        await session.reload();
+      }
+      const before = Date.now();
+      await session.prompt('check the clock');
+      assert.equal(session.getLastAssistantText(), 'offline response', session.messages.at(-1).errorMessage);
+      assert.equal(bodies.length, 2);
+      for (const body of bodies) {
+        assert.deepEqual(prompt(body), prompt(baseline));
+        assert.equal(body.service_tier, 'priority');
+        assert.equal(body.reasoning.effort, 'disabled');
+        assert.ok(hasClock(body));
+        assert.ok(!body.input.some(item => item.type === 'configuration_update' && item.reasoning?.effort));
+      }
+      const result = bodies[1].input.find(item => item.type === 'function_call_output');
+      const { deadline, remainingSeconds } = JSON.parse(result.output);
+      const start = Date.parse(deadline) - (fixed ? 30 * 60_000 : 24 * 3_600_000);
+      assert.ok(remainingSeconds > 0 && start >= before && start <= Date.now());
+    }
+  });
+}

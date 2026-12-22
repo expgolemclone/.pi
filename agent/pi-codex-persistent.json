@@ -1,3 +1,4 @@
 {
-  "openai/gpt-6.3-astra": "disabled"
+  "openai/gpt-6.3-astra": "disabled",
+  "openai-codex/gpt-6.3-astra": "disabled"
 }
