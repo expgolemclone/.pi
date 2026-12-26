@@ -1,3 +1,7 @@
 {
-  "mcpServers": {}
+  "mcpServers": {
+    "alarm": {
+      "url": "https://alarm-mcp.com/mcp"
+    }
+  }
 }
