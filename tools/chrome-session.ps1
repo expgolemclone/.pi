@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:NO_UPDATE_NOTIFIER = '1'
-Set-Location C:/dev
+Set-Location -LiteralPath $env:DEV_ROOT
 
 function Initialize-NativeProcess {
     if ('ChromeSessionNativeProcess' -as [type]) { return }
@@ -99,7 +99,7 @@ try {
         }
         # Run without handle inheritance so the detached cliDaemon does not hold callers' stdout pipes open.
         $attachArgs = '-NoProfile -Command "& playwright-cli -s=chrome attach --cdp=remote-debugging://chrome --json"'
-        $code = [ChromeSessionNativeProcess]::RunHidden([Environment]::ProcessPath, $attachArgs, 'C:/dev')
+        $code = [ChromeSessionNativeProcess]::RunHidden([Environment]::ProcessPath, $attachArgs, $env:DEV_ROOT)
         if ($code -ne 0) {
             throw "playwright-cli attach failed with exit code $code."
         }

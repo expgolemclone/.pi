@@ -19,7 +19,7 @@ test('tests use mise-managed Pi without a project-local installation', () => {
 });
 
 function fixture(t) {
-  const home = mkdtempSync('C:/dev/tmp/pi-native-settings-test-');
+  const home = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-native-settings-test-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const agentDir = join(home, '.pi/agent');
   mkdirSync(join(agentDir, 'extensions'), { recursive: true });

@@ -38,7 +38,7 @@ function completed(serviceTier, item = { type: 'message', id: 'offline-message',
 }
 
 async function fixture(t) {
-  const dir = mkdtempSync('C:/dev/tmp/pi-fast-mode-test-');
+  const dir = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-fast-mode-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const auth = { type: 'oauth', refresh: 'offline-refresh', expires: 9999999999999 };
   const credentials = new InMemoryCredentialStore();

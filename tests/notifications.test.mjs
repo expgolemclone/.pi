@@ -23,8 +23,8 @@ const imports = registerHooks({
 const { default: notifier, soundCommand } = await import('../agent/extensions/notify.ts');
 imports.deregister();
 const soundPath = join(root, 'agent/sounds/ready.wav');
-mkdirSync('C:/dev/tmp', { recursive: true });
-const home = mkdtempSync('C:/dev/tmp/pi-notifications-test-');
+mkdirSync(join(process.env.DEV_ROOT, 'tmp'), { recursive: true });
+const home = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-notifications-test-'));
 after(() => rmSync(home, { recursive: true, force: true }));
 const piRoot = join(home, '.pi');
 for (const path of ['agent/AGENTS.md', 'agent/mcp.json', 'agent/settings.json',
@@ -537,7 +537,7 @@ test('PowerShell sound command uses encoded input and loads the WAV once', () =>
 });
 
 test('real audio plays under Restricted without a .ps1 or policy relaxation', async t => {
-  const directory = mkdtempSync('C:/dev/tmp/pi-notify-policy-test-');
+  const directory = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-notify-policy-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const file = join(directory, 'blocked.ps1');
   writeFileSync(file, "Write-Output 'This script must not execute'\n");
@@ -553,7 +553,7 @@ test('real audio plays under Restricted without a .ps1 or policy relaxation', as
 });
 
 test('real Pi restores the correct Windows Terminal even from an inactive tab', { timeout: 120000 }, async t => {
-  const directory = mkdtempSync('C:/dev/tmp/pi-notify-terminal-test-');
+  const directory = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-notify-terminal-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const agentDir = join(directory, '.pi/agent');
   mkdirSync(join(agentDir, 'extensions'), { recursive: true });
@@ -664,7 +664,7 @@ test('real Pi restores the correct Windows Terminal even from an inactive tab', 
   const extensionPaths = loader.getExtensions().extensions.map(extension => extension.path);
   assert.equal(extensionPaths.filter(path => path === notifyPath).length, 1);
   assert.ok(extensionPaths.indexOf(notifyPath) < extensionPaths.indexOf(fixturePath));
-  const pwsh = execFileSync('mise.exe', ['which', 'pwsh'], { encoding: 'utf8' }).trim();
+  const pwsh = execFileSync('mise', ['which', 'pwsh'], { encoding: 'utf8' }).trim();
   const assignments = { homePath: directory, agentDir, nodePath: process.execPath,
     cliPath: join(packageRoot, 'dist/bundle/cli.js'), pwshPath: pwsh,
     windowTitle: `pi-notify-test-${Date.now()}-${process.pid}`,

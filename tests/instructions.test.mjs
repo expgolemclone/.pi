@@ -14,7 +14,7 @@ test('instructions are a regular file managed directly by the Pi repository', ()
 });
 
 function fixture(t) {
-  const directory = mkdtempSync('C:/dev/tmp/pi-native-instructions-test-');
+  const directory = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-native-instructions-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const agentDir = join(directory, 'agent');
   const cwd = join(directory, 'project');

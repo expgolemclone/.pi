@@ -3,7 +3,7 @@ import { findPackageJSON } from 'node:module';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const installation = execFileSync('mise.exe', ['where', 'npm:@earendil-works/pi-coding-agent'], { encoding: 'utf8' }).trim();
+const installation = execFileSync('mise', ['where', 'npm:@earendil-works/pi-coding-agent'], { encoding: 'utf8' }).trim();
 const manifest = findPackageJSON('@earendil-works/pi-coding-agent', pathToFileURL(join(installation, 'package.json')));
 export const sdk = await import(pathToFileURL(join(dirname(manifest), 'dist/index.js')));
 export const packageRoot = sdk.getPackageDir();

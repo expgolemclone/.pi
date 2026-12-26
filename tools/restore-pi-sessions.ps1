@@ -35,7 +35,7 @@ if ($sessions.Count -eq 0) {
     return
 }
 
-$mise = (Get-Command mise.exe -CommandType Application -ErrorAction Stop).Source
+$mise = (Get-Command mise -CommandType Application -ErrorAction Stop).Source
 $powerShell = & $mise which pwsh
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $powerShell -PathType Leaf)) {
     throw 'Could not resolve mise-managed PowerShell.'

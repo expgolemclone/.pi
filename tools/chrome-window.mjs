@@ -8,13 +8,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const sessionScript = fileURLToPath(new URL('./chrome-session.ps1', import.meta.url));
 
 export function getChromeEndpoint() {
-  return execFileSync('mise.exe', [
+  return execFileSync('mise', [
     'exec', '--', 'pwsh', '-NoProfile', '-File', sessionScript,
   ], { encoding: 'utf8', windowsHide: true }).trim();
 }
 
 export async function loadPlaywright() {
-  const installation = execFileSync('mise.exe', ['where', 'npm:@playwright/cli'], { encoding: 'utf8', windowsHide: true }).trim();
+  const installation = execFileSync('mise', ['where', 'npm:@playwright/cli'], { encoding: 'utf8', windowsHide: true }).trim();
   const cliManifest = realpathSync(findPackageJSON('@playwright/cli', pathToFileURL(join(installation, 'package.json'))));
   const playwrightManifest = realpathSync(findPackageJSON('playwright', pathToFileURL(cliManifest)));
   const coreManifest = realpathSync(findPackageJSON('playwright-core', pathToFileURL(playwrightManifest)));

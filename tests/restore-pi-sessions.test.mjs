@@ -6,12 +6,12 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 const script = fileURLToPath(new URL('../tools/restore-pi-sessions.ps1', import.meta.url));
-const powerShell = execFileSync('mise.exe', ['which', 'pwsh'], { encoding: 'utf8' }).trim();
+const powerShell = execFileSync('mise', ['which', 'pwsh'], { encoding: 'utf8' }).trim();
 const literal = value => "'" + value.replaceAll("'", "''") + "'";
 const encode = command => Buffer.from(command, 'utf16le').toString('base64');
 
 function fixture(t) {
-  const root = resolve(mkdtempSync('C:/dev/tmp/pi-restore-sessions-test-'));
+  const root = resolve(mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-restore-sessions-test-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const sessions = join(root, 'sessions');
   const capture = join(root, 'terminal.jsonl');
@@ -137,7 +137,7 @@ test('does not launch Terminal when storage is absent, empty, or has only missin
 });
 
 test('fails with the file path instead of silently ignoring an invalid session header', async t => {
-  for (const header of ['{invalid', '{}', '{"type":"other","cwd":"C:/dev"}', '{"type":"session","cwd":"relative"}']) {
+  for (const header of ['{invalid', '{}', '{"type":"other","cwd":"/"}', '{"type":"session","cwd":"relative"}']) {
     await t.test(header, t => {
       const f = fixture(t);
       const path = f.session('invalid', f.project(), 1);
@@ -166,6 +166,6 @@ test('requires mise instead of falling back to system PowerShell', t => {
   f.session('session', f.project(), 1);
   const result = f.run({ env: { PATH: f.root } });
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /mise.exe/);
+  assert.match(result.stderr, /mise/);
   assert.deepEqual(result.calls, []);
 });

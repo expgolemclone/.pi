@@ -17,7 +17,7 @@ const bundlePath = 'agent/extensions/custom-compaction';
 const systemPrompt = readFileSync(join(root, bundlePath, 'COMPACTION.md'), 'utf8').trim();
 
 async function fixture(t) {
-  const directory = mkdtempSync(join('C:/dev/tmp/', 'pi-compaction-test-'));
+  const directory = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-compaction-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const agentDir = join(directory, 'agent');
   const bundle = join(agentDir, 'extensions/custom-compaction');

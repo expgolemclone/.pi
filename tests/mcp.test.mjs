@@ -14,7 +14,7 @@ test('Pi does not duplicate the workspace-owned MCP server configuration', () =>
 });
 
 async function fixture(t, { failConnection = false } = {}) {
-  const directory = mkdtempSync('C:/dev/tmp/pi-native-mcp-test-');
+  const directory = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-native-mcp-test-'));
   const journal = join(directory, 'server.jsonl');
   const serverPath = join(directory, 'server.mjs');
   const integrationPath = join(directory, 'integration.mjs');
