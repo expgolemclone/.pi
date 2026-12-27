@@ -1,23 +1,24 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { aiRoot, sdk } from './support/pi-runtime.mjs';
 
-const config = JSON.parse(readFileSync(new URL('../agent/mcp.json', import.meta.url), 'utf8'));
+const { defaultTools } = JSON.parse(readFileSync(new URL('../agent/settings.json', import.meta.url), 'utf8'));
+const { REPOMAP_ROOT, REPOMAP_PROFILE } = process.env;
+const { readProfile, repositoryPath } = await import(pathToFileURL(join(REPOMAP_ROOT, 'repomap.mjs')));
+const workspace = 'expgolemclone/kintone-workspace';
+const repositories = await readProfile(REPOMAP_ROOT, REPOMAP_PROFILE);
+const options = { timeout: 30000, skip: !repositories.some(entry => entry.repository === workspace) };
 const { fauxProvider, fauxAssistantMessage, fauxToolCall } = await import(pathToFileURL(
   join(aiRoot, 'dist/providers/faux.js')));
 
-test('Pi does not duplicate the workspace-owned MCP server configuration', () => {
-  assert.deepEqual(config, { mcpServers: {} });
-});
-
-async function fixture(t, { failConnection = false } = {}) {
+async function fixture(t, { failConnection = false, mcp = true } = {}) {
   const directory = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-native-mcp-test-'));
   const journal = join(directory, 'server.jsonl');
   const serverPath = join(directory, 'server.mjs');
-  const integrationPath = join(directory, 'integration.mjs');
+  const integrationPath = join(directory, 'integrations', 'pi.js');
   const records = () => existsSync(journal)
     ? readFileSync(journal, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   let runtime;
@@ -58,7 +59,14 @@ async function fixture(t, { failConnection = false } = {}) {
     command: failConnection ? join(directory, 'missing-node.exe') : process.execPath,
     args: [serverPath, journal], cwd: directory, timeout: 10,
   };
-  writeFileSync(integrationPath, `export default function (pi) { pi.registerMcpServer('kintone', ${JSON.stringify(serverConfig)}); }`);
+  const source = await repositoryPath(REPOMAP_ROOT, REPOMAP_PROFILE, workspace);
+  const revision = 'a'.repeat(40);
+  const release = join(directory, 'releases', revision, 'config');
+  mkdirSync(release, { recursive: true });
+  mkdirSync(join(directory, 'integrations'));
+  copyFileSync(join(source, 'integrations', 'pi.js'), integrationPath);
+  writeFileSync(join(directory, 'active.json'), JSON.stringify({ revision }));
+  writeFileSync(join(release, 'mcp.json'), JSON.stringify(serverConfig));
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('Network forbidden in fixture'); });
   const faux = fauxProvider({ models: [{ id: 'native-mcp-fixture' }] });
   const modelRuntime = await sdk.ModelRuntime.create({ authPath: join(directory, 'auth.json'), modelsPath: null, refreshOnCreate: false });
@@ -66,14 +74,17 @@ async function fixture(t, { failConnection = false } = {}) {
   const errors = [];
   const createRuntime = async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
     const settingsManager = sdk.SettingsManager.inMemory({
-      defaultTools: ['codemode'], compaction: { enabled: false }, retry: { enabled: false },
+      defaultTools, compaction: { enabled: false }, retry: { enabled: false },
       cacheWarming: 'off', defaultProjectTrust: 'never', enableInstallTelemetry: false,
     });
     const services = await sdk.createAgentSessionServices({ cwd, agentDir, settingsManager, modelRuntime,
       resourceLoaderOptions: {
         noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
         additionalExtensionPaths: [integrationPath],
-        extensionFactories: [sdk.createCodemodeExtension(), sdk.createMcpExtension()],
+        extensionFactories: [
+          sdk.createCodemodeExtension(),
+          ...(mcp ? [sdk.createMcpExtension({ loadConfig: () => ({ servers: [], errors: [] }) })] : []),
+        ],
       },
     });
     const result = await sdk.createAgentSessionFromServices({ services, sessionManager, sessionStartEvent,
@@ -88,51 +99,63 @@ async function fixture(t, { failConnection = false } = {}) {
   const bind = session => session.bindExtensions({ onError: event => errors.push(event) });
   runtime.setRebindSession(bind);
   await bind(runtime.session);
-  async function prompt(responses) {
-    faux.setResponses(responses);
+  async function run(code) {
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall('codemode', { code }), { stopReason: 'toolUse' }),
+      fauxAssistantMessage('Done'),
+    ]);
     await runtime.session.prompt('Local fixture operation');
     assert.deepEqual(errors, []);
-    return runtime.session.messages.filter(message => message.role === 'toolResult');
+    return runtime.session.messages.findLast(message => message.role === 'toolResult');
   }
-  const use = () => prompt([
-    fauxAssistantMessage(fauxToolCall('codemode', { code: 'const found = await searchTools("echo", { namespace: "mcp__kintone" }); if (found.length !== 1) throw Error("Missing fixture tool"); const result = await tools.mcp__kintone__echo({ text: "fixture-ok" }); text(result);' }), { stopReason: 'toolUse' }),
-    fauxAssistantMessage('Used fixture'),
-  ]);
-  return { runtime, records, prompt, use };
+  const use = async () => {
+    const result = await run('return await tools.mcp__kintone__echo({ text: "fixture-ok" });');
+    assert.ok(!result.isError, JSON.stringify(result));
+    assert.match(JSON.stringify(result.content), /fixture-ok/);
+  };
+  const systemSections = () => JSON.stringify(runtime.session.messages
+    .filter(message => message.role === 'system').map(message => message.sections));
+  return { runtime, records, run, use, systemSections };
 }
 
 function assertNativeTools(f) {
   const names = f.runtime.session.getActiveToolNames();
   assert.ok(names.includes('codemode'));
-  assert.ok(!names.includes('kintone_connect'));
   assert.ok(!names.some(name => name.startsWith('mcp__kintone__')));
-  assert.ok(!f.runtime.session.systemPrompt.includes('kintone_connect'));
-  assert.ok(!f.runtime.session.systemPrompt.includes('Echo fixture text'));
 }
 
-test('native Pi connects and discovers MCP without a connection tool or eager tool declarations', { timeout: 30000 }, async t => {
+test('Pi starts kintone only on scoped discovery and reuses the connection', options, async t => {
   const f = await fixture(t);
   assertNativeTools(f);
-  const results = await f.use();
-  assert.ok(results.every(result => !result.isError), JSON.stringify(results));
-  assert.ok(JSON.stringify(results).includes('fixture-ok'));
-  assert.equal(f.records().filter(row => row.event === 'start').length, 1);
-  assert.equal(f.records().filter(row => row.event === 'call').length, 1);
+  const unrelated = await f.run('await api("read"); return "kintone/RULES.md"');
+  assert.ok(!unrelated.isError);
+  assert.match(f.systemSections(), /mcp__kintone/);
+  assert.deepEqual(f.records(), []);
+  const found = await f.run('return await searchTools("echo", { namespace: "mcp__kintone" })');
+  assert.match(JSON.stringify(found.content), /mcp__kintone__echo/);
+  await f.use();
+  await f.use();
+  assert.deepEqual(f.records().map(row => row.event), ['start', 'call', 'call']);
   assertNativeTools(f);
 });
 
-test('native Pi reports failed discovery without claiming a ready connection', { timeout: 30000 }, async t => {
-  const f = await fixture(t, { failConnection: true });
-  const results = await f.prompt([
-    fauxAssistantMessage(fauxToolCall('codemode', { code: 'const found = await searchTools("echo", { namespace: "mcp__kintone" }); if (found.length === 0) throw Error("kintone connection unavailable");' }), { stopReason: 'toolUse' }),
-    fauxAssistantMessage('Connection failed'),
-  ]);
-  assert.equal(results.at(-1).isError, true);
-  assert.match(JSON.stringify(results.at(-1)), /kintone connection unavailable/);
+test('Pi does not advertise or register kintone when MCP is disabled', options, async t => {
+  const f = await fixture(t, { mcp: false });
+  const result = await f.run('return await api("mcp__kintone")');
+  assert.ok(!result.isError);
+  assert.doesNotMatch(f.systemSections(), /mcp__kintone/);
   assert.deepEqual(f.records(), []);
 });
 
-test('native Pi reconnects across new, resume, reload and fork, and closes every child', { timeout: 30000 }, async t => {
+test('Pi reports a failed first connection to the calling script', options, async t => {
+  const f = await fixture(t, { failConnection: true });
+  const result = await f.run('return await tools.mcp__kintone__echo({ text: "test" })');
+  assert.equal(result.isError, true);
+  assert.match(JSON.stringify(result.content), /failed to connect|missing-node/);
+  assert.deepEqual(f.records(), []);
+});
+
+test('a direct first call works across new, resume, reload and fork, closing every child', options, async t => {
   const f = await fixture(t);
   await f.use();
   const original = f.runtime.session.sessionFile;
@@ -149,6 +172,8 @@ test('native Pi reconnects across new, resume, reload and fork, and closes every
     await transition();
     for (const row of previous) assert.throws(() => process.kill(row.pid, 0), /ESRCH/);
     assertNativeTools(f);
+    await f.run('return 1');
+    assert.equal(f.records().filter(row => row.event === 'start').length, starts);
     await f.use();
     assert.equal(f.records().filter(row => row.event === 'start').length, ++starts);
   }

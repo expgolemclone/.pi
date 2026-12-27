@@ -5,7 +5,8 @@
     "edit",
     "write",
     "find",
-    "ls"
+    "ls",
+    "codemode"
   ],
   "defaultProjectTrust": "never",
   "extensions": [
