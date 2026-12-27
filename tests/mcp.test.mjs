@@ -18,7 +18,7 @@ async function fixture(t, { failConnection = false, mcp = true } = {}) {
   const directory = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-native-mcp-test-'));
   const journal = join(directory, 'server.jsonl');
   const serverPath = join(directory, 'server.mjs');
-  const integrationPath = join(directory, 'integrations', 'pi.js');
+  const integrationPath = join(directory, 'integrations', 'pi.ts');
   const records = () => existsSync(journal)
     ? readFileSync(journal, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   let runtime;
@@ -64,7 +64,7 @@ async function fixture(t, { failConnection = false, mcp = true } = {}) {
   const release = join(directory, 'releases', revision, 'config');
   mkdirSync(release, { recursive: true });
   mkdirSync(join(directory, 'integrations'));
-  copyFileSync(join(source, 'integrations', 'pi.js'), integrationPath);
+  copyFileSync(join(source, 'integrations', 'pi.ts'), integrationPath);
   writeFileSync(join(directory, 'active.json'), JSON.stringify({ revision }));
   writeFileSync(join(release, 'mcp.json'), JSON.stringify(serverConfig));
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('Network forbidden in fixture'); });
@@ -115,7 +115,7 @@ async function fixture(t, { failConnection = false, mcp = true } = {}) {
   };
   const systemSections = () => JSON.stringify(runtime.session.messages
     .filter(message => message.role === 'system').map(message => message.sections));
-  return { runtime, records, run, use, systemSections };
+  return { runtime, records, run, use, systemSections, integrationPath };
 }
 
 function assertNativeTools(f) {
@@ -145,6 +145,16 @@ test('Pi does not advertise or register kintone when MCP is disabled', options, 
   assert.ok(!result.isError);
   assert.doesNotMatch(f.systemSections(), /mcp__kintone/);
   assert.deepEqual(f.records(), []);
+});
+
+test('reload picks up a replaced integration at the same path', options, async t => {
+  const f = await fixture(t);
+  await f.use();
+  writeFileSync(f.integrationPath, 'export default function (pi) { pi.on("before_agent_start", e => { e.systemPromptOptions.sections.probe = "updated integration"; }); }');
+  await f.runtime.session.reload();
+  await f.run('return 1');
+  assert.match(f.systemSections(), /updated integration/);
+  assert.equal(f.records().filter(row => row.event === 'start').length, 1);
 });
 
 test('Pi reports a failed first connection to the calling script', options, async t => {

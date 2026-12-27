@@ -32,7 +32,7 @@ for (const path of ['agent/AGENTS.md', 'agent/mcp.json', 'agent/settings.json',
   mkdirSync(dirname(join(piRoot, path)), { recursive: true });
   cpSync(join(root, path), join(piRoot, path), { recursive: true });
 }
-const integrationPath = join(home, 'AppData/Local/kintone-workspace/integrations/pi.js');
+const integrationPath = join(home, 'AppData/Local/kintone-workspace/integrations/pi.ts');
 mkdirSync(dirname(integrationPath), { recursive: true });
 writeFileSync(integrationPath, "export default function (pi) { pi.registerMcpServer('kintone', { command: process.execPath }); }\n");
 

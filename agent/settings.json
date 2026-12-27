@@ -10,7 +10,7 @@
   ],
   "defaultProjectTrust": "never",
   "extensions": [
-    "~/AppData/Local/kintone-workspace/integrations/pi.js"
+    "~/AppData/Local/kintone-workspace/integrations/pi.ts"
   ],
   "defaultProvider": "openai",
   "defaultModel": "gpt-6.3-astra",
