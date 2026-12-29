@@ -50,7 +50,8 @@
 
 - 開発ルートは DEV_ROOT とする. Google のサービスは CLI を優先し, Google Workspace には gws を使う.
 - RAM 消費を抑えるため, Android エミュレータは使用しない.
-- Windows で対話用 pi を別ウィンドウに起動, 復元するときは Windows Terminal の `wt.exe -w new new-tab` を使う. 完了時のウィンドウ復元と白背景表示が働かないため, `conhost.exe` で代用しない.
+- pi セッションは必ず対話形式で起動, 復元する. バックグラウンド実行は禁止する.
+- Windows では pi セッションごとに Windows Terminal の `wt.exe -w new new-tab` で別ウィンドウを開く. 完了時のウィンドウ復元と白背景表示が働かないため, `conhost.exe` で代用しない.
 - Git コマンドではなく jj を使う. コミットは Conventional Commits, bookmark は main だけとする.
 - 非公開 repo で GitHub Actions は使わない.
 - jj workspace と一時ファイルは DEV_ROOT/tmp に置く. 他セッションの一時ファイルは読まない.
