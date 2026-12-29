@@ -49,6 +49,7 @@
 ## 開発環境
 
 - 開発ルートは DEV_ROOT とする. Google のサービスは CLI を優先し, Google Workspace には gws を使う.
+- Windows で対話用 pi を別ウィンドウに起動, 復元するときは Windows Terminal の `wt.exe -w new new-tab` を使う. 完了時のウィンドウ復元と白背景表示が働かないため, `conhost.exe` で代用しない.
 - Git コマンドではなく jj を使う. コミットは Conventional Commits, bookmark は main だけとする.
 - 非公開 repo で GitHub Actions は使わない.
 - jj workspace と一時ファイルは DEV_ROOT/tmp に置く. 他セッションの一時ファイルは読まない.
