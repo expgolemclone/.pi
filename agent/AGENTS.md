@@ -31,7 +31,7 @@
 - 利用者や他セッションの作業を守り, 必要なら独立 workspace を使う.
 - jj workspace と一時ファイルは DEV_ROOT/tmp. 他セッションの一時ファイルは読まない.
 - workspace は `--sparse-patterns empty` で作り必要分だけ実体化.
-- 禁止: 非公開 repo の GitHub Actions, Android エミュレータ, grep ツールとコマンド, 画像生成.
+- 禁止: 非公開 repo の GitHub Actions, Android エミュレータ, grep ツールとコマンド.
 - pi 起動, 復元は対話のみ. Windows はセッションごとに `wt.exe -w new new-tab` で別窓. conhost.exe 不可.
 - 複数エージェントは明示許可時のみ. 各自の独立 workspace と別窓で引数なしの `pi` を起動し, 完遂まで任せる.
 
