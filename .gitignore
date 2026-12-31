@@ -16,6 +16,7 @@
 !/agent/extensions/
 /agent/extensions/*
 !/agent/extensions/notify.ts
+!/agent/extensions/restore-pi-sessions.ts
 !/agent/extensions/fast-mode/
 /agent/extensions/fast-mode/*
 !/agent/extensions/fast-mode/index.ts

@@ -1,52 +1,66 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { aiRoot, sdk } from './support/pi-runtime.mjs';
 
+const { fauxProvider, fauxAssistantMessage: reply, fauxToolCall } =
+  await import(pathToFileURL(join(aiRoot, 'dist/providers/faux.js')));
+const extension = fileURLToPath(new URL('../agent/extensions/restore-pi-sessions.ts', import.meta.url));
 const script = fileURLToPath(new URL('../tools/restore-pi-sessions.ps1', import.meta.url));
 const powerShell = execFileSync('mise', ['which', 'pwsh'], { encoding: 'utf8' }).trim();
-const literal = value => "'" + value.replaceAll("'", "''") + "'";
-const encode = command => Buffer.from(command, 'utf16le').toString('base64');
+const literal = value => "'" + value.replaceAll(/['‘’‚‛]/g, '$&$&') + "'";
+const shutdown = Date.UTC(2026, 1, 1);
 
 function fixture(t) {
   const root = resolve(mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-restore-sessions-test-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const sessions = join(root, 'sessions');
+  const state = join(root, 'restore-pi-sessions');
   const capture = join(root, 'terminal.jsonl');
-  function project(name = 'project') {
-    const path = join(root, name);
-    mkdirSync(path, { recursive: true });
-    return path;
+  mkdirSync(sessions);
+  const records = () => existsSync(state) ? readdirSync(state).map(file => join(state, file)) : [];
+  function session(id, cwd = root) {
+    const path = join(sessions, id + '.jsonl');
+    writeFileSync(path, JSON.stringify({ type: 'session', version: 3, id, cwd }) + '\nnot parsed: history\n');
+    return { path, id };
   }
-  function session(name, cwd, minute) {
-    const path = join(sessions, name + '.jsonl');
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify({ type: 'session', version: 3, id: name, cwd }) + '\nnot parsed: conversation history\n');
-    const modified = new Date(Date.UTC(2026, 0, 1) + minute * 60000);
-    utimesSync(path, modified, modified);
-    return path;
+  let next = 0;
+  function track(saved, { last = -1000, since = -60000, closed = false } = {}) {
+    mkdirSync(state, { recursive: true });
+    const record = join(state, ++next + (closed ? '.closed.json' : '.json'));
+    writeFileSync(record, JSON.stringify({ ...saved, since: shutdown + since }));
+    const time = new Date(shutdown + last);
+    utimesSync(record, time, time);
+    return record;
   }
-  function run({ exitCode = 0, env = {} } = {}) {
-    const command = `function wt.exe {
+  function run({ at = shutdown, clean = true, previous = 1074, exitCode = 0, env = {} } = {}) {
+    rmSync(capture, { force: true });
+    const command = `function Get-WinEvent {
+      $end = [DateTimeOffset]::FromUnixTimeMilliseconds(${at}).UtcDateTime
+      [pscustomobject]@{ Id=20; TimeCreated=$end.AddMinutes(1); Properties=@(@{ Value=$${clean} }) }
+      [pscustomobject]@{ Id=${previous}; TimeCreated=$end }
+    }
+    function wt.exe {
       [IO.File]::AppendAllText(${literal(capture)}, (ConvertTo-Json -InputObject @($args) -Compress) + "\n")
       $global:LASTEXITCODE = ${exitCode}
     }
-    & ${literal(script)} -SessionDirectory ${literal(sessions)}`;
-    const result = spawnSync(powerShell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encode(command)], {
+    & ${literal(script)} -AgentDirectory ${literal(root)}`;
+    const result = spawnSync(powerShell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+      Buffer.from(command, 'utf16le').toString('base64')], {
       encoding: 'utf8', timeout: 30000, env: { ...process.env, ...env },
     });
     assert.ifError(result.error);
     const calls = existsSync(capture) ? readFileSync(capture, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
     return { ...result, calls };
   }
-  return { root, sessions, project, session, run };
+  return { root, sessions, records, session, track, run };
 }
 
 function commands(result) {
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.ok(result.calls.length > 0);
   return result.calls.map(args => {
     assert.equal(args.length, 9);
     assert.deepEqual(args.slice(0, 8), ['-w', 'new', 'new-tab', powerShell, '-NoLogo', '-NoProfile', '-NoExit', '-EncodedCommand']);
@@ -58,114 +72,159 @@ function assertSession(command, cwd, path) {
   assert.ok(command.startsWith("$ErrorActionPreference = 'Stop'; "));
   assert.ok(command.includes('Set-Location -LiteralPath ' + literal(cwd) + ';'), command);
   assert.ok(command.endsWith(' exec -- pi --session ' + literal(path)), command);
-  assert.ok(!command.includes('--continue'));
 }
 
-test('restores the five most recent sessions in separate windows, including two from one directory', t => {
+test('restores every open interval covering shutdown once, not recent files or stale windows', t => {
   const f = fixture(t);
-  const cwd = f.project();
-  const paths = Array.from({ length: 7 }, (_, index) => f.session('group/' + (7 - index), cwd, index));
+  const paths = Array.from({ length: 7 }, (_, index) => {
+    const saved = f.session(String(index));
+    f.track(saved, { last: -1000 - index * 1000 });
+    return saved.path;
+  });
+  f.track(f.session('0'), { last: -9000 });
+  f.track(f.session('stale'), { last: -60000 });
+  f.track(f.session('closed'), { last: -50, closed: true });
+  f.track(f.session('late'), { since: 50, last: 60 });
+  f.track(f.session('missing-cwd', join(f.root, 'removed')));
+  const removed = f.session('deleted');
+  f.track(removed);
+  rmSync(removed.path);
+  f.session('not-active');
+
   const selected = commands(f.run());
-  assert.equal(selected.length, 5);
-  selected.forEach((command, index) => assertSession(command, cwd, paths[6 - index]));
+  assert.equal(selected.length, paths.length);
+  paths.forEach((path, index) => assertSession(selected[index], f.root, path));
+  assert.deepEqual(f.records(), []);
+  assert.deepEqual(commands(f.run()), []);
 });
 
-test('skips missing working directories without consuming the five slots', t => {
+test('a window closed by Windows still qualifies, but not a session already reopened on this boot', t => {
   const f = fixture(t);
-  const cwd = f.project();
-  f.session('newest-but-missing', join(f.root, 'deleted-project'), 100);
-  const paths = Array.from({ length: 6 }, (_, index) => f.session(String(index), cwd, index));
+  const cwd = join(f.root, "person's project [x]; $value 日本語");
+  mkdirSync(cwd);
+  const saved = f.session("person’s [x]; $value 日本語", cwd);
+  f.track(saved, { last: 1200, closed: true });
+  const manual = f.session('manual');
+  f.track(manual);
+  const live = f.track(manual, { since: 75000, last: 80000 });
   const result = f.run();
   const selected = commands(result);
-  assert.equal(selected.length, 5);
-  selected.forEach((command, index) => assertSession(command, cwd, paths[5 - index]));
-  assert.match(result.stdout, /Skipping missing working directory/);
+  assert.equal(selected.length, 1);
+  assertSession(selected[0], cwd, saved.path);
+  assert.ok(result.calls[0].every(argument => !argument.includes(cwd) && !argument.includes(saved.path)));
+  assert.deepEqual(f.records(), [live]);
 });
 
-test('restores fewer than five sessions without parsing conversation history', t => {
+test('no fallback without activity or a confirmed shutdown on the immediately previous boot', t => {
   const f = fixture(t);
-  const a = f.project('a');
-  const b = f.project('b');
-  const older = f.session('older', a, 1);
-  const newer = f.session('newer', b, 2);
-  const selected = commands(f.run());
-  assert.equal(selected.length, 2);
-  assertSession(selected[0], b, newer);
-  assertSession(selected[1], a, older);
+  const saved = f.session('recent');
+  assert.deepEqual(commands(f.run()), []);
+  f.track(saved);
+  assert.deepEqual(commands(f.run({ clean: false })), []);
+  assert.deepEqual(commands(f.run({ previous: 20 })), []);
 });
 
-test('does not inspect older files once five usable sessions have been selected', t => {
+test('rejects a replaced session rather than opening a different conversation', t => {
   const f = fixture(t);
-  const cwd = f.project();
-  const older = f.session('corrupt-old-session', cwd, 0);
-  writeFileSync(older, '{invalid');
-  utimesSync(older, new Date(0), new Date(0));
-  for (let index = 1; index <= 5; index++) f.session(String(index), cwd, index);
-  assert.equal(commands(f.run()).length, 5);
-});
-
-test('keeps spaces, apostrophes, Unicode, brackets and semicolons inside encoded literals', t => {
-  const f = fixture(t);
-  const cwd = f.project("person's project [x]; $value 日本語");
-  const path = f.session("group with spaces/person's [x]; $value 日本語", cwd, 0);
+  const saved = f.session('original');
+  f.track({ ...saved, id: 'different' });
   const result = f.run();
-  const [command] = commands(result);
-  assertSession(command, cwd, path);
-  assert.ok(result.calls[0].every(argument => !argument.includes(cwd) && !argument.includes(path)));
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Cannot read Pi session/);
+  assert.deepEqual(result.calls, []);
 });
 
-test('breaks equal modification times deterministically by full path', t => {
+test('requires mise and stops on Terminal failure without retrying or consuming the failed launch', t => {
   const f = fixture(t);
-  const cwd = f.project();
-  const b = f.session('b', cwd, 1);
-  const a = f.session('a', cwd, 1);
-  const selected = commands(f.run());
-  assertSession(selected[0], cwd, a);
-  assertSession(selected[1], cwd, b);
-});
-
-test('does not launch Terminal when storage is absent, empty, or has only missing directories', async t => {
-  for (const kind of ['absent', 'empty', 'missing-project']) await t.test(kind, t => {
-    const f = fixture(t);
-    if (kind === 'empty') mkdirSync(f.sessions);
-    if (kind === 'missing-project') f.session('missing', join(f.root, 'missing'), 1);
-    const result = f.run();
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(result.calls, []);
-    assert.match(result.stdout, /No (saved|resumable) Pi sessions/);
-  });
-});
-
-test('fails with the file path instead of silently ignoring an invalid session header', async t => {
-  for (const header of ['{invalid', '{}', '{"type":"other","cwd":"/"}', '{"type":"session","cwd":"relative"}']) {
-    await t.test(header, t => {
-      const f = fixture(t);
-      const path = f.session('invalid', f.project(), 1);
-      writeFileSync(path, header);
-      const result = f.run();
-      assert.notEqual(result.status, 0);
-      assert.ok(result.stderr.includes(path));
-      assert.match(result.stderr, /Cannot read Pi session/);
-      assert.deepEqual(result.calls, []);
-    });
-  }
-});
-
-test('stops on Terminal failure without retrying or starting later sessions', t => {
-  const f = fixture(t);
-  const cwd = f.project();
-  for (let index = 0; index < 3; index++) f.session(String(index), cwd, index);
+  f.track(f.session('a'));
+  f.track(f.session('b'));
+  const missing = f.run({ env: { PATH: f.root } });
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /mise/);
+  assert.deepEqual(missing.calls, []);
   const result = f.run({ exitCode: 23 });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Windows Terminal failed with exit code 23/);
   assert.equal(result.calls.length, 1);
+  assert.equal(f.records().length, 2);
 });
 
-test('requires mise instead of falling back to system PowerShell', t => {
-  const f = fixture(t);
-  f.session('session', f.project(), 1);
-  const result = f.run({ env: { PATH: f.root } });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /mise/);
-  assert.deepEqual(result.calls, []);
-});
+async function interactive(t, f) {
+  t.mock.property(process, 'env', { ...process.env, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: f.root });
+  assert.equal(sdk.getAgentDir(), f.root);
+  const provider = fauxProvider();
+  const modelRuntime = await sdk.ModelRuntime.create({ authPath: join(f.root, 'auth.json'),
+    modelsPath: null, modelsStorePath: join(f.root, 'models.json'), allowModelNetwork: false });
+  modelRuntime.registerNativeProvider(provider.provider);
+  const settingsManager = sdk.SettingsManager.inMemory({ extensions: [extension], defaultTools: [],
+    cacheWarming: 'off', retry: { enabled: false, provider: { maxRetries: 0 } } });
+  const manager = sdk.SessionManager.create(f.root, f.sessions);
+  const { session } = await sdk.createAgentSession({ cwd: f.root, agentDir: f.root, modelRuntime,
+    settingsManager, sessionManager: manager, model: provider.getModel() });
+  const errors = [];
+  t.after(async () => {
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+    session.dispose();
+    await modelRuntime.dispose();
+    assert.deepEqual(errors, []);
+  });
+  await session.bindExtensions({ mode: 'tui', onError: error => errors.push(error) });
+  assert.ok(session.getActiveToolNames().includes('complete_task'), JSON.stringify(errors));
+  async function ask(prompt, ...responses) {
+    provider.setResponses(responses);
+    await session.prompt(prompt);
+    assert.equal(provider.getPendingResponseCount(), 0, session.messages.at(-1)?.errorMessage);
+    assert.deepEqual(errors, []);
+  }
+  return { ask, session, manager };
+}
+
+const complete = () => reply(fauxToolCall('complete_task', {}), { stopReason: 'toolUse' });
+
+test('normal answers can still be pending; completion is durable only after a successful final answer',
+  { skip: process.platform !== 'win32' }, async t => {
+    const f = fixture(t);
+    const { ask, session, manager } = await interactive(t, f);
+    assert.deepEqual(f.records(), []);
+    await ask('plan', reply('Waiting for do.'));
+    const plan = manager.getLeafId();
+    assert.equal(f.records().length, 1);
+    await session.reload();
+    assert.equal(f.records().length, 1);
+    await ask('do', complete(), () => {
+      assert.equal(f.records().length, 1);
+      return reply('Done.');
+    });
+    assert.deepEqual(f.records(), []);
+    const done = sdk.SessionManager.open(manager.getSessionFile()).getLeafId();
+    await session.reload();
+    assert.deepEqual(f.records(), []);
+    await session.navigateTree(plan);
+    assert.equal(f.records().length, 1);
+    await session.navigateTree(done);
+    assert.deepEqual(f.records(), []);
+    await ask('new request', reply('Need approval.'));
+    const at = Date.now();
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+    const selected = commands(f.run({ at }));
+    assert.equal(selected.length, 1);
+    assertSession(selected[0], f.root, manager.getSessionFile());
+  });
+
+test('an interruption or failure after complete_task never commits the declaration',
+  { skip: process.platform !== 'win32' }, async t => {
+    const f = fixture(t);
+    const { ask, session } = await interactive(t, f);
+    for (const stopReason of ['aborted', 'error', 'length']) {
+      await ask('try', complete(), reply('partial', { stopReason, errorMessage: 'interrupted' }));
+      assert.equal(f.records().length, 1);
+    }
+    await ask('follow up', complete(), async () => {
+      await session.followUp('another request');
+      return reply('Done.');
+    }, reply('Waiting.'));
+    await session.reload();
+    assert.equal(f.records().length, 1);
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'resume' });
+    assert.deepEqual(f.records(), []);
+  });
