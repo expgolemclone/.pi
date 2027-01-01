@@ -18,7 +18,7 @@
     "openai/gpt-6.3-astra",
     "openai-codex/gpt-6.3-astra"
   ],
-  "hideThinkingBlock": true,
-  "lastChangelogVersion": "1.10.0",
+  "hideThinkingBlock": false,
+  "lastChangelogVersion": "1.12.0",
   "deviceId": "e72c129f-1c9d-4186-9d0f-45013cb02137"
 }
