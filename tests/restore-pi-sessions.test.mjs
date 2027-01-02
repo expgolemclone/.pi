@@ -43,7 +43,17 @@ function fixture(t) {
       [pscustomobject]@{ Id=20; TimeCreated=$end.AddMinutes(1); Properties=@(@{ Value=$${clean} }) }
       [pscustomobject]@{ Id=${previous}; TimeCreated=$end }
     }
-    function wt.exe {
+    function journalctl {
+      $global:LASTEXITCODE = 0
+      if ($args -contains '--list-boots') {
+        '[{"index":-1,"boot_id":"abc"},{"index":0,"first_entry":${(at + 60000) * 1000}}]'
+        return
+      }
+      if ($args -notcontains '--boot=abc') { throw 'Wrong boot' }
+      ${previous === 1074 ? `'{"MESSAGE_ID":"98268866d1d54a499c4e98921d93bc40","__REALTIME_TIMESTAMP":"${at * 1000}"}'` : ''}
+      ${clean ? `'{"MESSAGE_ID":"d93fb3c9c24d451a97cea615ce59c00b"}'` : ''}
+    }
+    function ${process.platform === 'linux' ? 'systemd-run' : 'wt.exe'} {
       [IO.File]::AppendAllText(${literal(capture)}, (ConvertTo-Json -InputObject @($args) -Compress) + "\n")
       $global:LASTEXITCODE = ${exitCode}
     }
@@ -62,6 +72,11 @@ function fixture(t) {
 function commands(result) {
   assert.equal(result.status, 0, result.stderr || result.stdout);
   return result.calls.map(args => {
+    if (process.platform === 'linux') {
+      assert.ok(args.includes('--expand-environment=no'));
+      assert.ok(args.includes('--user'));
+      return args.slice(args.indexOf('wezterm'));
+    }
     assert.equal(args.length, 9);
     assert.deepEqual(args.slice(0, 8), ['-w', 'new', 'new-tab', powerShell, '-NoLogo', '-NoProfile', '-NoExit', '-EncodedCommand']);
     return Buffer.from(args[8], 'base64').toString('utf16le');
@@ -69,6 +84,12 @@ function commands(result) {
 }
 
 function assertSession(command, cwd, path) {
+  if (process.platform === 'linux') {
+    const mise = execFileSync('which', ['mise'], { encoding: 'utf8' }).trim();
+    assert.deepEqual(command, ['wezterm', 'start', '--always-new-process', '--cwd', cwd,
+      '--', mise, 'exec', '--', 'pi', '--session', path]);
+    return;
+  }
   assert.ok(command.startsWith("$ErrorActionPreference = 'Stop'; "));
   assert.ok(command.includes('Set-Location -LiteralPath ' + literal(cwd) + ';'), command);
   assert.ok(command.endsWith(' exec -- pi --session ' + literal(path)), command);
@@ -98,7 +119,7 @@ test('restores every open interval covering shutdown once, not recent files or s
   assert.deepEqual(commands(f.run()), []);
 });
 
-test('a window closed by Windows still qualifies, but not a session already reopened on this boot', t => {
+test('a window closed during shutdown still qualifies, but not a session already reopened on this boot', t => {
   const f = fixture(t);
   const cwd = join(f.root, "person's project [x]; $value 日本語");
   mkdirSync(cwd);
@@ -111,7 +132,9 @@ test('a window closed by Windows still qualifies, but not a session already reop
   const selected = commands(result);
   assert.equal(selected.length, 1);
   assertSession(selected[0], cwd, saved.path);
-  assert.ok(result.calls[0].every(argument => !argument.includes(cwd) && !argument.includes(saved.path)));
+  if (process.platform === 'win32') {
+    assert.ok(result.calls[0].every(argument => !argument.includes(cwd) && !argument.includes(saved.path)));
+  }
   assert.deepEqual(f.records(), [live]);
 });
 
@@ -144,7 +167,7 @@ test('requires mise and stops on Terminal failure without retrying or consuming 
   assert.deepEqual(missing.calls, []);
   const result = f.run({ exitCode: 23 });
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Windows Terminal failed with exit code 23/);
+  assert.match(result.stderr, /Terminal failed with exit code 23/);
   assert.equal(result.calls.length, 1);
   assert.equal(f.records().length, 2);
 });
@@ -182,7 +205,7 @@ async function interactive(t, f) {
 const complete = () => reply(fauxToolCall('complete_task', {}), { stopReason: 'toolUse' });
 
 test('normal answers can still be pending; completion is durable only after a successful final answer',
-  { skip: process.platform !== 'win32' }, async t => {
+  async t => {
     const f = fixture(t);
     const { ask, session, manager } = await interactive(t, f);
     assert.deepEqual(f.records(), []);
@@ -212,7 +235,7 @@ test('normal answers can still be pending; completion is durable only after a su
   });
 
 test('an interruption or failure after complete_task never commits the declaration',
-  { skip: process.platform !== 'win32' }, async t => {
+  async t => {
     const f = fixture(t);
     const { ask, session } = await interactive(t, f);
     for (const stopReason of ['aborted', 'error', 'length']) {

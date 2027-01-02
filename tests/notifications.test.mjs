@@ -43,6 +43,7 @@ const readyWrite = '\x1b]10;#000000\x07\x1b]11;#ffffff\x07';
 const restoredWrite = '\x1b]10;#aabbcc\x07\x1b]11;#112233\x07';
 
 function terminalEnvironment(t, value = 'fixture-terminal') {
+  t.mock.property(process, 'platform', 'win32');
   const old = process.env.WT_SESSION;
   if (value === null) delete process.env.WT_SESSION;
   else process.env.WT_SESSION = value;
@@ -196,6 +197,50 @@ test('noninteractive and extension inputs do not minimize a window', async t => 
   }
   assert.deepEqual(h.minimizes, []);
   assert.equal(h.exec.mock.callCount(), 0);
+});
+
+test('Sway serializes a fast completion with hiding, keeping the original terminal and workspace', async t => {
+  t.mock.property(process, 'platform', 'linux');
+  t.mock.property(process, 'env', { ...process.env, WEZTERM_PANE: '0', WEZTERM_UNIX_SOCKET: '/run/wezterm/gui-sock-81', SWAYSOCK: 'test' });
+  const hidden = Promise.withResolvers();
+  const moves = [];
+  let title = 'pi';
+  let inScratchpad = false;
+  const h = harness(t, t.mock.fn(async (command, args) => {
+    if (command === 'pw-play') return success;
+    if (command === 'wezterm') return { ...success, stdout: JSON.stringify([{ pane_id: 0, title: 'pi' }]) };
+    if (args.includes('get_tree')) {
+      const node = values => ({ nodes: [], floating_nodes: [], ...values });
+      const pi = node({ id: 8, name: inScratchpad ? 'updated' : title, pid: 81, visible: !inScratchpad, type: 'con' });
+      return { ...success, stdout: JSON.stringify(node({ nodes: [
+        node({ type: 'workspace', name: '2', num: 2, nodes: [
+          node({ id: 9, name: 'pi', pid: 81, focused: true }), ...(inScratchpad ? [] : [pi]),
+        ] }),
+        node({ type: 'workspace', name: '__i3_scratch', floating_nodes: inScratchpad ? [pi] : [] }),
+      ] })) };
+    }
+    moves.push(args[0]);
+    if (moves.length === 1) {
+      await hidden.promise;
+      inScratchpad = true;
+    }
+    return success;
+  }));
+  h.ctx.ui.setTitle = value => { title = value; };
+  await h.handlers.get('input')({ source: 'interactive' }, h.ctx);
+  const running = h.handlers.get('agent_start')({}, h.ctx);
+  const restored = settle(h);
+  await h.replyColors(originalColors);
+  hidden.resolve();
+  await Promise.all([running, restored]);
+  assert.equal(title, 'pi');
+  assert.deepEqual(moves, ['[con_id=8 pid=81] move scratchpad', '[con_id=8 pid=81] move workspace number 2, floating disable']);
+  assert.ok(h.exec.mock.calls.some(({ arguments: [cmd, args] }) => cmd === 'pw-play' && args[0] === soundPath));
+  assert.deepEqual(h.windowWrites, []);
+  h.input('x');
+  assert.deepEqual(h.writes, [readyWrite, restoredWrite]);
+  assert.deepEqual(h.notifications, []);
+  shutdown(h);
 });
 
 test('without Windows Terminal a prompt does not minimize a window', async t => {
@@ -520,7 +565,8 @@ test('a dark fixed theme is not made unreadable, including for a late reply', as
   shutdown(h);
 });
 
-test('PowerShell sound command uses encoded input and loads the WAV once', () => {
+test('PowerShell sound command uses encoded input and loads the WAV once', t => {
+  t.mock.property(process, 'platform', 'win32');
   const cmd = soundCommand();
   assert.equal(cmd.command, 'mise.exe');
   assert.deepEqual(cmd.args.slice(0, 6), ['exec', '--', 'pwsh', '-NoProfile', '-NonInteractive', '-EncodedCommand']);
@@ -536,7 +582,7 @@ test('PowerShell sound command uses encoded input and loads the WAV once', () =>
   assert.ok(decode(soundCommand(path).args).includes(`$SoundPath = '${path.replaceAll("'", "''")}'`));
 });
 
-test('real audio plays under Restricted without a .ps1 or policy relaxation', async t => {
+test('real audio plays under Restricted without a .ps1 or policy relaxation', { skip: process.platform !== 'win32' }, async t => {
   const directory = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-notify-policy-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const file = join(directory, 'blocked.ps1');
@@ -552,7 +598,7 @@ test('real audio plays under Restricted without a .ps1 or policy relaxation', as
   assert.equal(stdout, '');
 });
 
-test('real Pi restores the correct Windows Terminal even from an inactive tab', { timeout: 120000 }, async t => {
+test('real Pi restores the correct Windows Terminal even from an inactive tab', { timeout: 120000, skip: process.platform !== 'win32' }, async t => {
   const directory = mkdtempSync(join(process.env.DEV_ROOT, 'tmp', 'pi-notify-terminal-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const agentDir = join(directory, '.pi/agent');

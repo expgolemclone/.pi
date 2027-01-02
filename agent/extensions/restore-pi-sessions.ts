@@ -11,10 +11,10 @@ const tool = "complete_task";
 // leaves the last heartbeat; a graceful quit gives us an exact end time.
 function track(ctx: ExtensionContext, path: string) {
   const directory = join(getAgentDir(), "restore-pi-sessions");
-  mkdirSync(directory, { recursive: true });
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
   const base = join(directory, randomUUID());
   const file = base + ".json";
-  writeFileSync(file, JSON.stringify({ path, id: ctx.sessionManager.getSessionId(), since: Date.now() }));
+  writeFileSync(file, JSON.stringify({ path, id: ctx.sessionManager.getSessionId(), since: Date.now() }), { mode: 0o600 });
 
   function touch() {
     const now = new Date();
@@ -32,7 +32,7 @@ function track(ctx: ExtensionContext, path: string) {
   return (quit: boolean) => {
     clearInterval(timer);
     if (quit) {
-      // Terminal closure during Windows shutdown is also reported as "quit".
+      // Terminal closure during shutdown can also be reported as "quit".
       touch();
       renameSync(file, base + ".closed.json");
     } else {
@@ -42,7 +42,7 @@ function track(ctx: ExtensionContext, path: string) {
 }
 
 export default function (pi: ExtensionAPI) {
-  if (process.platform !== "win32") return;
+  if (process.platform !== "win32" && process.platform !== "linux") return;
   pi.on("session_start", (_event, ctx) => {
     const path = ctx.sessionManager.getSessionFile();
     if (ctx.mode !== "tui" || !path) return;
